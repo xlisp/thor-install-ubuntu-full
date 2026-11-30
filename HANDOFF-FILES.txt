@@ -1,0 +1,46 @@
+# 拷贝清单：把下面这些文件/目录拷给其他 AI（保持相对路径）
+# 用法：先读 HANDOFF.md（完整背景与未解问题），再按需读下列文件。
+
+## 一、问题核心（必拷）
+HANDOFF.md                          ← 先读这个：全部背景/事实/未解问题
+thor-port/sm8475-xiaomi-thor.dts    ← thor 设备树源码（当前状态）
+thor-port/thor.config               ← 内核配置碎片（defconfig 之上的差异）
+thor-port/bootimg.conf              ← 启动镜像布局参数
+scripts/verify-regulators.py        ← 稳压器约束校验器（含从内核源码解析的档位表）
+scripts/verify-boot-images.py       ← 启动镜像校验器
+output/build-image.log              ← 最近一次构建+校验输出
+output/overnight.log                ← 通宵 6 轮自动刷机的完整日志
+output/flash.log                    ← 刷机结果日志
+
+## 二、关键源码参考（建议拷）
+scripts/build-kernel-macos.sh       ← 内核交叉编译脚本（含全部 macOS 补丁说明）
+scripts/raw2simg.py                 ← sparse 镜像转换器（含格式注释）
+scripts/build-initramfs.sh          ← initramfs 构建脚本
+scripts/mkcpio.py                   ← cpio 归档器
+scripts/flash-thor.sh               ← 刷机脚本（含布局实测/防呆）
+thor-port/initramfs/init            ← initramfs /init（诊断逻辑全在这里）
+thor-port/rootfs-overlay/usr/local/sbin/thor-usb-gadget      ← USB gadget 脚本
+thor-port/rootfs-overlay/usr/local/sbin/thor-first-boot      ← 首启脚本
+thor-port/panel-xiaomi-l1-38-0c-0a.c                         ← 面板驱动（1440x3200 DSC AMOLED）
+
+## 三、硬件基准（大文件，按需拷）
+src/fdt/thor.dtb                    ← 厂商设备树原始 DTB（硬件参数的唯一真相源）
+src/fdt/thor.dts                    ← 厂商设备树反编译文本（bootargs 里有真实面板名证明）
+backup/thor-raw-dts.txt             ← 同上的原始字段版（带原始整数值）
+backup/diting-raw-dts.txt           ← 姊妹机 diting 的厂商 DT 反编译（对照用）
+MORNING.md                          ← 给机主的操作说明（含已发现问题的简版）
+
+## 四、构建产物（如果要继续刷机才需要；单文件较大）
+output/boot.img                     ← 64M 启动镜像
+output/vendor_boot.img              ← 1.1M（含 DTB + initramfs）
+output/initramfs.cpio.gz            ← 1.0M initramfs
+output/rootfs-sparse.img            ← 528M sparse 根文件系统
+output/rootfs.img                   ← 12G（稀疏，实占约 500M）根文件系统
+output/kernel-build.log             ← 内核构建日志
+
+## 五、上下文（可选）
+src/linux-diting/                   ← 内核树（2G，含 thor 分支；问代码问题时需要）
+  └─ drivers/regulator/qcom-rpmh-regulator.c   ← RPMH 电源驱动（档位表+probe 逻辑）
+  └─ drivers/soc/qcom/cmd-db.c                 ← cmd-db（资源地址数据库）
+src/diting-ubuntu/                  ← diting 参考移植的构建系统与文档（docs/ 特别有价值）
+README.md                           ← 项目完整文档（15 章）

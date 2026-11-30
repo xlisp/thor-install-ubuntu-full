@@ -1,0 +1,298 @@
+#!/bin/sh
+# thor initramfs (/init): static busybox, runs before the root filesystem.
+#
+# 1. API filesystems
+# 2. USB gadget (NCM + ACM through configfs) as soon as the device controller
+#    exists, so that a failed root mount still leaves a shell reachable
+# 3. rescue shells: /dev/ttyGS0 (USB serial) and TCP 2323 (USB network)
+# 4. root: the ext4 volume labelled thor-root, then switch to systemd.
+#
+# Without root filesystem and USB controller the initramfs stays and shows
+# one screen of diagnostics. VOLUME DOWN returns to fastboot at once;
+# without it the phone returns by itself after
+#     thor.autoreturn seconds (default 20) + 5 s per bit of a status code
+# because the time until it reappears in fastboot is the only channel out
+# that works without USB and storage:
+#     1 = USB controller   2 = block devices   4 = pm8350c ldo10   8 = nothing deferred
+# thor.hold=1 on the command line: never return by itself.
+#
+# The gadget and the API filesystems are not moved into the new root: systemd
+# mounts its own, and the rescue daemon keeps working mounts this way. The
+# configfs gadget itself lives in the kernel and survives the switch.
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+say() {
+	echo "thor-initramfs: $*"
+	echo "thor-initramfs: $*" >> /initramfs.log
+}
+
+# Reboot into fastboot (ABL) without the button combo, also from this
+# initramfs that has no reboot(8) with arguments: reboot reason 2
+# ("bootloader") into the PMK8350 SDAM cell at 0x48, then an immediate reset.
+# Same method as the Diting port's diting-reboot-bootloader.
+to_fastboot() {
+	say "$* -> rebooting to fastboot"
+	cell=""
+	for d in /sys/bus/nvmem/devices/*; do
+		case "$(readlink -f "$d/of_node" 2>/dev/null)" in
+		*/pmic@0/nvram@7100) cell="$d/nvmem" ;;
+		esac
+	done
+	if [ -n "$cell" ]; then
+		printf '\004' | dd of="$cell" bs=1 seek=72 count=1 conv=notrunc 2>/dev/null
+	else
+		say "WARNING: PMK8350 SDAM (nvram@7100) not found, plain reboot"
+	fi
+	sync
+	echo 1 > /proc/sys/kernel/sysrq
+	echo b > /proc/sysrq-trigger
+	sleep 5
+	reboot -f
+}
+
+# "configured" once a USB host is attached to the gadget
+usb_host_attached() {
+	case "$(cat /sys/class/udc/*/state 2>/dev/null)" in
+	*configured*) return 0 ;;
+	esac
+	return 1
+}
+
+# Bring-up images pass thor.requireusb=1: only leave the initramfs while a
+# USB host is attached (otherwise the diagnostics below are all there is).
+# Without it the root filesystem alone is enough.
+usb_ok() {
+	[ -z "$requireusb" ] && return 0
+	usb_host_attached
+}
+
+# ext4 volume label of a block device; empty for anything else.
+# (busybox-static has no blkid: read the superblock at byte 1024 directly,
+# magic at +56, s_volume_name at +120.)
+ext4_label() {
+	[ "$(dd if="$1" bs=1 skip=1080 count=2 2>/dev/null | xxd -p)" = "53ef" ] || return 0
+	dd if="$1" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0'
+}
+
+# the block device of the ext4 volume labelled thor-root, or ""
+find_root() {
+	for p in /sys/block/*/*/; do
+		n="${p%/}"
+		n="${n##*/}"
+		dev="/dev/$n"
+		[ -b "$dev" ] || continue
+		[ "$(ext4_label "$dev")" = "thor-root" ] && { echo "$dev"; return 0; }
+	done
+	return 1
+}
+
+switch_to_root() {
+	if ! mount -o rw "$1" /newroot; then
+		say "mounting $1 failed"
+		return 1
+	fi
+	say "root on $1: switching to systemd"
+	kill "$console_pid" "$gadget_pid" $keypids 2>/dev/null
+	exec switch_root /newroot /sbin/init
+}
+
+# One screen of diagnostics: a photo of it answers "why is X not up".
+diag() {
+	mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+	printf '\033[H\033[J'
+	echo "================== thor diagnostics, $(cut -d. -f1 /proc/uptime) s =================="
+	echo "kernel: $(uname -r)"
+	echo "usb controller: $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')| state: $(cat /sys/class/udc/*/state 2>/dev/null | tr '\n' ' ')"
+	echo "block devices  : $(ls /sys/block 2>/dev/null | tr '\n' ' ')"
+	echo "regulators    : $(cat /sys/class/regulator/regulator.*/name 2>/dev/null | grep -c .) ; ldo10: $(cat /sys/class/regulator/regulator.*/name 2>/dev/null | grep l10c | tr '\n' ' ')"
+echo "root device   : ${rootdev:-not found} ; usb gadget: $([ -d /sys/kernel/config/usb_gadget/thor ] && echo created || echo missing) ; ttyGS0: $([ -e /dev/ttyGS0 ] && echo yes || echo no)"
+	echo "registered phys: $(ls /sys/class/phy 2>/dev/null | tr '\n' ' ')"
+	echo "input devices  : $(for d in /sys/class/input/input*; do echo -n "$(cat "$d/name" 2>/dev/null) "; done)"
+	echo "--- deferred devices -------------------------------------------------"
+	head -n 12 /sys/kernel/debug/devices_deferred 2>&1
+	echo "--- regulator errors (dmesg) -----------------------------------------"
+	dmesg | grep -iE "unsupportable|could not find RPMH|failed to register|probe of .*regulators-|regulators-[0-9]|Invalid Command DB|command db" | tail -n 14
+	echo "--- probe errors (dmesg) ---------------------------------------------"
+	dmesg | grep -iE "failed|error|timed out|not ready|deferred" |
+		grep -viE "initcall|devlink|no fixed|firmware|regulatory" | tail -n 14
+	echo "--- device links not active (consumer -- supplier) -------------------"
+	for l in /sys/class/devlink/*; do
+		st="$(cat "$l/status" 2>/dev/null)"
+		case "$st" in active | "") ;; *) echo "${l##*/} $st" ;; esac
+	done | head -n 10
+	echo "--- usb gadget -------------------------------------------------------"
+	tail -n 4 /tmp/gadget.log 2>/dev/null
+	echo "======================================================================"
+}
+
+# Volume down -> fastboot. A reader per event device; input_event (64 bit) is
+# 8+8 bytes of time, u16 type, u16 code, s32 value, little-endian.
+watch_keys() {
+	for e in /sys/class/input/input*/event*; do
+		dev="/dev/input/${e##*/}"
+		[ -c "$dev" ] || continue
+		(
+			while :; do
+				ev="$(dd if="$dev" bs=24 count=1 2>/dev/null | xxd -p | tr -d '\n')"
+				[ -n "$ev" ] || exit 0
+				# EV_KEY 01 00, KEY_VOLUMEDOWN 72 00, press 01 00 00 00
+				case "$ev" in
+				*0100720001000000) to_fastboot "volume down pressed" ;;
+				esac
+			done
+		) &
+		keypids="$keypids $!"
+	done
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+
+cmdline="$(cat /proc/cmdline)"
+# the LAST occurrence on the cmdline wins (later values override earlier ones)
+case " $cmdline " in
+*" thor.requireusb=0"*) requireusb="" ;;
+esac
+case " $cmdline " in
+*" thor.hold=1"*) hold=1 ;;
+*) hold="" ;;
+esac
+autoreturn="$(echo " $cmdline " | sed -n 's/.* thor\.autoreturn=\([0-9]*\).*/\1/p')"
+autoreturn="${autoreturn:-20}"
+case " $cmdline " in
+*" thor.requireusb="*) requireusb=1 ;;
+*) requireusb="" ;;
+esac
+keypids=""
+
+say "started, kernel $(uname -r)"
+
+# --- USB gadget: NCM (172.16.42.1) + ACM serial -----------------------------
+(
+	i=0
+	while [ "$i" -lt 120 ]; do
+		if /thor-usb-gadget start >/tmp/gadget.log 2>&1; then
+			say "USB gadget up"
+			exit 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	say "no USB device controller appeared: $(tail -n 2 /tmp/gadget.log)"
+) &
+gadget_pid=$!
+
+# --- rescue shell on the USB serial port ----------------------------------
+(
+	i=0
+	while [ ! -e /dev/ttyGS0 ] && [ "$i" -lt 120 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -e /dev/ttyGS0 ] || exit 0
+	say "rescue shell on /dev/ttyGS0"
+	exec setsid cttyhack sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1
+) &
+console_pid=$!
+
+# --- rescue shell on the USB network (outlives the root switch) ------------
+# Root shell on a point-to-point USB link; bring-up only.
+cat > /rescue.sh <<'EOF'
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+exec chroot /proc/1/root /bin/sh
+EOF
+chmod 755 /rescue.sh
+(
+	i=0
+	while ! ip link show usb0 >/dev/null 2>&1 && [ "$i" -lt 120 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	# telnetd daemonises on success; nc is the fallback
+	telnetd -p 2323 -l /rescue.sh || while :; do nc -l -p 2323 -e /rescue.sh; done
+) &
+
+# --- root filesystem + USB controller: both, or the initramfs stays --------
+rootdev=""
+i=0
+while [ "$i" -lt 20 ]; do
+	[ -z "$rootdev" ] && rootdev="$(find_root)"
+	if [ -n "$rootdev" ] && usb_ok; then
+		break
+	fi
+	sleep 1
+	i=$((i + 1))
+done
+if [ -z "$hold" ] && [ -n "$rootdev" ] && usb_ok; then
+	switch_to_root "$rootdev"
+fi
+
+# --- stay: diagnostics on the screen, fastboot on request -------------------
+dmesg -n 1
+say "no root filesystem or no USB host after ${i} s (rootdev=${rootdev:-none}, hold=${hold:-0})"
+# P1 markers, told apart by the return time:
+#   +90 s  root device with the thor-root label found (UFS + label scan OK)
+#   +45 s  block devices exist, but no thor-root label (label scan / content)
+#   +38 s  no block devices at all (UFS still not up)
+# P3 ladder: total-regulator-count decides the extra delay. The count is
+# what the diag screen also shows; the host decodes it from the return time.
+#   +14 s >=  1 regulator   (something probed)
+#   +28 s >= 15 regulators  (at least one PMIC registered)
+#   +42 s >= 30 regulators  (several PMICs; pm8350c alone would be ~20)
+#   +80 s ldo10 registered  (pm8350c fully working)
+#   +45 s sdX disks         (UFS up)
+#   +90 s root label found
+nreg="$(cat /sys/class/regulator/regulator.*/name 2>/dev/null | grep -c .)"
+[ "$nreg" -ge 1 ]  && { say "P3a: $nreg regulators"; sleep 14; }
+[ "$nreg" -ge 15 ] && { say "P3b: 15+ regulators"; sleep 14; }
+[ "$nreg" -ge 30 ] && { say "P3c: 30+ regulators"; sleep 14; }
+grep -q l10c /sys/class/regulator/regulator.*/name 2>/dev/null && { say "P3d: ldo10 registered"; sleep 80; }
+# P2: sdX = UFS SCSI disks up. +45 s; +90 s = label found.
+[ -n "$(ls /sys/block/sd* 2>/dev/null)" ] && { say "P2: sd disks present ($(ls /sys/block/sd* 2>/dev/null | wc -l))"; sleep 45; }
+[ -n "$rootdev" ] && { say "P1 marker: root found, waiting 90 s"; sleep 90; }
+diag
+watch_keys
+
+code=0
+[ -n "$rootdev" ] && code=$((code + 1))
+[ -n "$(ls /sys/class/udc 2>/dev/null)" ] && code=$((code + 2))
+[ -d /sys/kernel/config/usb_gadget/thor ] && code=$((code + 4))
+[ -e /dev/ttyGS0 ] && code=$((code + 8))
+cat /sys/class/regulator/regulator.*/name 2>/dev/null | grep -q l10c && code=$((code + 16))
+mounted=0
+mountpoint -q /newroot 2>/dev/null || mount | grep -q " on /newroot " && mounted=1
+[ "$mounted" = 1 ] && code=$((code + 32))
+usb_host_attached && code=$((code + 64))
+[ -n "$hold" ] && autoreturn=99999
+deadline=$((autoreturn + code * 5))
+[ "$deadline" -lt 5 ] && deadline=5
+
+echo "status code $code"
+echo "bits: 1 root-label, 2 udc, 4 gadget-dir, 8 ttyGS0, 16 ldo10, 32 root-mounted, 64 usb-host"
+echo "VOLUME DOWN: back to fastboot now."
+echo "Without it: fastboot in ${deadline} s."
+echo "With USB: root shell on the serial port and telnet 172.16.42.1 / 169.254.42.1 port 2323."
+
+i=0
+while [ "$i" -lt "$deadline" ]; do
+	sleep 1
+	i=$((i + 1))
+	if [ -z "$rootdev" ] && [ $((i % 5)) = 0 ] && [ "$i" -lt 120 ]; then
+		rootdev="$(find_root)"
+		[ -n "$rootdev" ] && say "root appeared late: $rootdev"
+	fi
+	# a host that shows up late still gets the full system
+	if [ -z "$hold" ] && [ -n "$rootdev" ] && [ $((i % 5)) = 0 ] && usb_ok; then
+		switch_to_root "$rootdev"
+	fi
+	if [ $((i % 15)) = 0 ]; then
+		echo "  alive ${i}s: fastboot in $((deadline - i)) s (volume down: now)"
+	fi
+done
+to_fastboot "no root filesystem or no USB host"
+exec sh < /dev/console > /dev/console 2>&1

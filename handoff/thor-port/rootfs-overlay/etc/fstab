@@ -1,0 +1,3 @@
+# root: the ext4 volume labelled thor-root (the Android userdata partition),
+# mounted by the initramfs (label scan) and the kernel (root=PARTLABEL=).
+LABEL=thor-root	/		ext4	errors=remount-ro	0	1

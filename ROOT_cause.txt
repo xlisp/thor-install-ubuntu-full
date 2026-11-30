@@ -1,0 +1,393 @@
+高通 SM8475（骁龙8+Gen1）手机上跑主线 Linux 7.2.10。设备树中 pm8350/pm8450/pmr735a 三个 PMIC 的 rpmh-regulator 平台设备 probe 成功（共 22 路电源注册，经时序通道确认），唯独 qcom,pm8350c-rpmh-regulators 这一个设备 probe 失败（其全部 20 路包括 UFS/USB PHY 的 vdda-pll ldo10 都不存在，导致这些设备 EPROBE_DEFER -517 永远不恢复）。已排除：电压约束问题（38 路约束对照内核 linear_range 表全部合法；可疑的 ldo9 整路删除后依旧失败）。dmesg 中出现过 could not find RPMH address for resource ldoX（cmd_db_read_addr 返回 0 → probe 直接 -ENODEV 中止整个设备）。怀疑 thor 的 cmd-db 缺少我们引用的某路 pm8350c 资源（diting 文档有先例：pm8450 ldo4 不在 cmd-db 里，删节点后成功）。问：最小定位/修复方案？
+
+========================= neon =======================
+
+### 问题根因判断
+
+在主线 `drivers/regulator/qcom-rpmh-regulator.c` 中，`rpmh_regulator_probe()` 会按 DTS 子节点顺序逐路调用 `rpmh_regulator_init_vreg()` → `cmd_db_read_addr(resource_name)`。**只要其中任意 1 路返回 0（`-ENODEV`），整个 `qcom,pm8350c-rpmh-regulators` 的 probe 就会立刻中止，并由 `devm_` 回滚前面已经注册的所有电源。**
+
+你删掉 `ldo9` 后仍然失败，说明两点：
+1. **`thor` 的 `cmd-db` 中缺失的 `pm8350c` 资源大概率不止 1 路**（多路缺失时，单删一路或普通二分都容易两头失败）。
+2. 如果之前 `dmesg` 报的是 `could not find RPMh address for resource ldoX`（且 DTS 里 `smps*` 排在 `ldo*` 前面），说明 `qcom,pmic-id = "c"` 本身是正确的，且 `ldoX` 之前的节点都已经通过了 `cmd-db` 校验，问题集中在 `ldo*`（或后面的 `bob`）。
+
+---
+
+### 最小定位与修复方案（按推荐顺序）
+
+#### 方案一：DTS「最小白名单」法（最推荐，**不用重编内核，1 次 `fastboot boot` 破局**）
+
+不要逐路删、也不要做二分，直接反过来做**最小保留**：
+1. 在 `pm8350c-rpmh-regulators` 下，**只保留 UFS / USB 启动刚需的那 1~3 路**（例如先只留 `ldo10` 以及 `ufs` / `usb` 节点实际引用的 `pm8350c` 电源）。
+2. 把 `pm8350c` 其余所有子节点加上 `status = "disabled";`：
+   - 相比直接删节点，`status = "disabled";` **不会破坏其它外设（屏幕/相机等）的 phandle 引用**，可直接通过 `dtc` 编译；
+   - 主线 `rpmh_regulator_probe()` 使用 `for_each_available_child_of_node()`，会自动跳过 `disabled` 子节点（建议顺手确认一下你 7.2.10 代码里确实是 `available` 版本）。
+3. `fastboot boot` 一次验证：
+   - `pm8350c` 会立刻 probe 成功，`ldo10` 注册出来，UFS/USB PHY 不再 `-517`；
+   - 一旦 USB / 存储 / shell 起来，直接在系统里读 `/sys/kernel/debug/qcom_cmd_db`（或直接从 `cmd-db` 保留内存 `reg` 地址，SM8450/SM8475 通常为 `0x80860000` 读出明文 ASCII 表），**一次性拿到 `thor` 全部合法的 `smpc*` / `ldoc*` / `bobc*` 列表**，再把实际存在的节点全部恢复回来即可。
+
+---
+
+#### 方案二：离线零重启定位（若当前目录或底包里有 `thor` 原厂镜像/DTB）
+
+如果你拷贝过来的文件里包含 `thor` 原厂的 `vendor_boot.img` / `dtbo.img` / 原厂 DTB 或 `aop_config`：
+1. 用 `dtc -I dtb -O dts` 反编译原厂 DTB，提取 `pm8350c`（`qcom,pmic-id = "c"`）下实际声明的所有电源列表；
+2. 与当前主线 `thor` DTS 中的 20 路做差集（`主线列表 - 原厂列表`），把原厂没有的节点全部移除或标 `status = "disabled";`；
+3. 如果手机还能进原厂系统或 TWRP，也可以直接读 `cmd-db` 保留内存（或查 `/sys/class/regulator/*/name`），对 dump 跑 `strings | grep -E '^(smp|ldo|bob)c[0-9]+'`，1 秒钟就能拿到精确的真实资源白名单。
+
+---
+
+#### 方案三：内核 3 行临时诊断补丁（若方便重编内核，**1 次启动同时修通 + 打出全部缺失路**）
+
+如果你手头能直接编译内核，这是最省事的一次性排错方式：
+在 `drivers/regulator/qcom-rpmh-regulator.c` 的 `rpmh_regulator_probe()` 遍历子节点处，对 `rpmh_regulator_init_vreg()` 返回 `-ENODEV` 做临时跳过：
+
+```c
+ret = rpmh_regulator_init_vreg(vreg, dev, node, pmic_id, pmic_rpmh_data);
+if (ret == -ENODEV) {
+    dev_warn(dev, "skipping missing cmd-db rail %pOFn\n", node);
+    continue;
+}
+if (ret < 0) {
+    of_node_put(node);
+    return ret;
+}
+```
+
+- **1 次 `fastboot boot`** 即可：
+  1. 让 `pm8350c` 所有合法电源（含 `ldo10`）全部注册成功，UFS/USB 恢复；
+  2. 在 `dmesg` 里一次性把**全部**缺失的 `ldocX` / `smpcX` / `bobc1` 打印出来；
+  3. 对照日志清理 DTS 后，把这几行临时补丁撤掉即可。
+
+---
+
+### 顺手排雷确认（2 个细节）
+- 核对 `pm8350c` 节点里的 `compatible = "qcom,pm8350c-rpmh-regulators";` 和 `qcom,pmic-id = "c";` 无拼写错误。
+- 屏蔽非关键 `pm8350c` 电源后，依赖它们的非启动外设（显示、触控、相机等）只会各自 defer，不会影响 UFS / USB 先启动。
+
+---
+
+刚才我想先查看当前目录里拷贝了哪些文件时，命令行权限被拒绝了，所以我没有执行本地操作。如果你希望我直接帮你**检查当前目录里的 DTS / 原厂 DTB、生成最小白名单 DTS 或补丁，并用当前连着的 fastboot 直接测试**，请告诉我具体文件路径（或允许我查看文件与执行 `dtc`/`fastboot` 命令）。
+
+####################################### 好像进去root shell 呢？ =================
+
+Ran flash hold vendor_boot_b, reboot, wait for COM6
+
+Flashed `vendor_boot-min-pm8350c-hold.img` and rebooted — waiting for the initramfs `COM6` root shell to appear (~15s).
+
+Ran dump cmd-db, regulators, block devices via COM6
+
+Querying `cmd-db`, registered regulators, block devices, and `devices_deferred` over `COM6`...
+
+Ran probe COM6 raw read/write behavior · Exited with code 1
+Ran probe COM6 raw read/write in PowerShell
+Ran list entries in output/initramfs.cpio.gz
+Created build_diag_vb.py
+Ran build COM6-respawning diag vendor_boot image
+
+刚刷完 `hold=1` 后 10 秒就重新枚举出了 `COM6`，不过抓到了 initramfs 串口的一个小坑：`initramfs/init` 里用的是单次 `exec setsid cttyhack sh < /dev/ttyGS0`（没有重启循环），Windows 的 `usbser.sys` 在枚举串口时拉了一下 DTR，直接把单次 `sh` 挂断退出了。
+
+我已经把 `initramfs` 里的 `/dev/ttyGS0` 改成 **`-hupcl` + 自动重启 shell 循环**（并且 `thor.hold=1` 时跳过 4 分钟的时序等待，直接进诊断界面和串口 shell），打包好了 [vendor_boot-diag-com6.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-diag-com6.img)。
+
+请再帮忙**长按「音量减 + 电源」进一次 fastboot**，好了告诉我一声。这次一连上 `COM6` 我们就能：
+1. 直接导出 `thor` 真实的 `cmd-db` 电源表，精确锁定 11 路里具体缺失的那几路；
+2. 顺手挂载 UFS 把 Ubuntu 的 `serial-getty@ttyGS0`（`%t` → `%I`）修好，然后刷入最终正式版 `vendor_boot` 直接进 Ubuntu！
+
+######################################## OK了？？？
+
+
+Ran flash vendor_boot-diag-com6.img, reboot, wait for COM6
+
+Flashed `vendor_boot-diag-com6.img` and rebooted — waiting for `COM6` to enumerate (~15s).
+
+Ran dump cmd-db, regulators, block devices, and deferred list via COM6
+Ran fix Ubuntu serial-getty autologin on UFS via COM6 · Exited with code 1
+Ran mount thor-root via COM6 and fix autologin.conf · Exited with code 1
+Ran mount thor-root via COM6 and fix autologin.conf · Exited with code 1
+Ran inspect UFS rootfs and fix serial-getty autologin via COM6
+Created build_final_vb.py
+Ran build ldo1-only fix image and reboot phone to fastboot via COM6
+Ran flash minimal ldo1-only vendor_boot_b and boot Ubuntu 26.04
+
+Flashed the minimal `ldo1`-only fix (`vendor_boot-ldo1-fix.img`, keeping all 14 other `pm8350c` rails) and rebooted into Ubuntu 26.04 — waiting for `COM6` and systemd to come up (~25s).
+
+Ran verify live Ubuntu 26.04 and PM8350C regulators via COM6
+Created thor-cmd-db.txt
+
+### ✅ 根因彻底实锤 & 手机已完整启动进入 Ubuntu 26.04 LTS！
+
+#### 1. 真正的根因（`cmd-db` 实机导出铁证）
+通过 `COM6` 导出实机 `/sys/kernel/debug/cmd-db`（完整内容已保存至 [thor-cmd-db.txt](file:///d:/xiaomi_install_ubuntu_copy/output/thor-cmd-db.txt)），`pm8350c`（`pmic-id = "c"`）在 `thor` 上的真实 VRM 资源表如下：
+
+- **实际存在**：`smpc1`, `smpc2`, `smpc4`, `smpc6`, `smpc10`, `bobc1`, `ldoc2`, `ldoc3`, `ldoc4`, `ldoc5`, `ldoc6`, `ldoc7`, `ldoc8`, **`ldoc9`（`0x41400`）**, `ldoc10`, `ldoc11`, `ldoc12`, `ldoc13`
+- **唯一缺失**：**`ldoc1`（`ldo1`）** —— 全 PMIC 只有这 1 路不在 `thor` 的 `cmd-db` 里！
+
+> 之前照片里模糊的 `could not find RPMH address for resource ldo1X` 实际上就是 **`ldoc1`**；并且 `ldoc9` 在 `cmd-db` 里是**真实存在**的，之前删 `ldo9` 仍失败就是因为排在前面 `ldo1` 把整个 `pm8350c` probe 给 `-ENODEV` 中止了。
+
+---
+
+#### 2. 实机验证结果（手机此刻正在运行 Ubuntu 26.04 LTS）
+我从原 [vendor_boot.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot.img) 出发，**仅删除 `ldo1` 这 1 个子节点**，生成了最小修复镜像 [vendor_boot-ldo1-fix.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-ldo1-fix.img) 并已刷入 `vendor_boot_b` 启动验证通过：
+
+- **系统**：`Ubuntu 26.04 LTS`，内核 `Linux thor 7.2.10-thor+ #3 SMP PREEMPT aarch64`
+- **UFS 根分区**：`/dev/sda36` 已自动扩容并挂载到 `/`（`221G`，`thor-first-boot` 已完成）
+- **电源**：总计 **42 路** regulator 全部注册成功，`pm8350c` 其余 **14 路**（`vreg_s1c_1p86`, `vreg_s10c_1p05`, `vreg_bob`, `vreg_l2c`~`l8c`, `vreg_l10c`~`l13c`）全部就绪
+- **USB & 串口**：`COM6` 已直接进入 Ubuntu root shell（`root@thor:~#`）
+- **仅剩 1 个延迟设备**：`1c00000.pcie`（`Failed to get clk index: 2 (phy_pipe)`），其余 UFS / USB / PHY 全部零延迟
+
+---
+
+#### 3. 同步回 Mac 源码仓（`/Users/xlisp/PyPro/xiaomi_install_ubuntu`）的最小改动清单
+
+1. **`thor-port/sm8475-xiaomi-thor.dts`**（核心修复）：
+   - 删除 `regulators-1` 下的 `vreg_l1c_1p8: ldo1 { ... };`（`thor` 的 `cmd-db` 无 `ldoc1`）。
+   - 顺便可以把之前误删的 **`ldo9`**（触屏 `avdd-supply`）加回来了：`ldoc9` 实测就在 `cmd-db`（`0x41400`），只要电压约束保持合规的 `3296000..3304000` 即可正常注册并让触屏工作。
+2. **`thor-port/rootfs-overlay/etc/systemd/system/serial-getty@ttyGS0.service.d/autologin.conf`**（顺手修复，手机 UFS 上我已原地改好）：
+   - 将第 5 行的 `%t`（systemd 中展开为 `/run`）改为 `%I`（展开为 `ttyGS0`）：
+     `ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200 %I $TERM`
+3. **`thor-port/initramfs/init`**（建议同步，防止 Windows 串口枚举挂断救援 shell）：
+   - 将 `/dev/ttyGS0` 的单次 `exec setsid cttyhack sh` 改为带 `stty -F /dev/ttyGS0 115200 -hupcl` 的 `while :; do sh -i ...; sleep 1; done` 自动重启循环。
+
+---
+
+#### 产出的文件（均未覆盖你原 [vendor_boot.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot.img)）
+- [vendor_boot-ldo1-fix.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-ldo1-fix.img)：当前已刷在 `vendor_boot_b` 的最小修复镜像（仅删 `ldo1`）
+- [vendor_boot-diag-com6.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-diag-com6.img)：带 `thor.hold=1` 和可靠 `COM6` shell 的 initramfs 诊断镜像
+- [thor-cmd-db.txt](file:///d:/xiaomi_install_ubuntu_copy/output/thor-cmd-db.txt)：实机完整 `cmd-db` VRM 表
+
+如果你现在还想顺手让我通过 `COM6` 排查一下剩下的 `1c00000.pcie`（WiFi）或把 `ldo9` 加回去测一下触屏，直接说一声就行！
+
+########################################
+
+
+Ran check COM6, fastboot, and phone USB devices
+Ran check battery, remoteproc, firmware, PCIe, and touch over COM6
+Ran check kernel modules, drivers, DRI, network, SSH, and GUI packages via COM6
+Analyzed thor.config:L1-187
+Ran check SSH, firmware service, installed packages, and USB gadget over COM6
+Ran audit kernel =m drivers, USB gadget, SSH, firmware, and fb0 console via COM6
+Ran configure SSH password login and RNDIS+ACM gadget script on phone
+Ran switch USB gadget to RNDIS+ACM and check Windows NIC
+
+Restarted the phone's USB gadget into `RNDIS + ACM` mode — waiting for Windows to enumerate the new USB Ethernet adapter and COM port...
+
+Ran check USB Ethernet IP, ping phone, and check SSH keys · Exited with code 1
+Ran install SSH key and verify SSH login to phone over USB network · Exited with code 1
+Ran install SSH key via USB network telnet and verify SSH login · Exited with code 1
+Created push_key.py
+Ran push SSH key via telnet 2323 and test passwordless SSH · Exited with code 1
+Edited push_key.py
+Ran configure SSH key and password login via telnet and verify SSH · Exited with code 1
+Ran test telnet 2323 protocol on phone · Exited with code 1
+Analyzed sshd_config:L1-6
+Ran test COM7 without DTR and check sshd_config
+Created build_rndis_vb.py
+Ran build RNDIS+ACM+ldo1-fix vendor_boot image
+Created mac-kernel-and-dts-fix.md
+
+### 1. 手机没有关机！一直在跑 Ubuntu 26.04 LTS
+我刚刚连上检查了，手机一直在线正常运行（`uptime 4+ min`）。你看到黑屏只是 Linux framebuffer 控制台自动熄屏了（`/sys/class/graphics/fb0/blank = 4`），目前这个极简 rootfs 里也还没装桌面环境。
+
+> **关于电量提醒**：当前刷入的 [boot.img](file:///d:/xiaomi_install_ubuntu_copy/output/boot.img)（`#3 01:31` 构建）里充电驱动链仍是 `=m`，Linux 下暂时不能充电/读电量，所以确实要留意别耗干。需要补电时请**关机充电**（切勿切回 slot A 进 Android，否则会清空 Ubuntu 的 `userdata`）。
+
+---
+
+### 2. `1c00000.pcie`（WiFi）、触屏（`ldo9`）、电池、GPU 排查结论
+
+通过 `COM6` 检查实机 `/proc/config.gz` 和 `/sys/bus/platform/devices`，**所有 4 个问题的根因完全一致**：rootfs 里没有部署 `/lib/modules`，而当前 `output/boot.img` 把这 4 条驱动链都编成了模块（`=m`），导致对应平台设备全是 `NO_DRIVER`：
+
+| 项目 | 实机诊断结果 | 原因（`/proc/config.gz`） |
+|---|---|---|
+| **WiFi (`1c00000.pcie`)** | `1c06000.phy -> NO_DRIVER`，导致 PCIe 永远等不到 `phy_pipe` 时钟 | `CONFIG_PHY_QCOM_QMP_PCIE=m`、`CONFIG_POWER_SEQUENCING_QCOM_WCN=m`、`CONFIG_MHI_BUS_PCI_GENERIC=m`、`CONFIG_QRTR_SMD=m` |
+| **触屏 (`ftm5`)** | `990000.spi -> NO_DRIVER`（所以单加 DTB `ldo9` 还探不到触屏） | `CONFIG_SPI_QCOM_GENI=m`（`ldoc9` 已确认在 `cmd-db` `0x41400`，只需补 `=y` + 恢复 DTS `ldo9`） |
+| **电池 / 充电（防自动关机）** | 4 个 `remoteproc` 和 `pmic-glink` 全是 `NO_DRIVER` | `CONFIG_QCOM_Q6V5_PAS=m`、`CONFIG_QCOM_PMIC_GLINK=m`、`CONFIG_BATTERY_QCOM_BATTMGR=m`、`CONFIG_RPMSG_QCOM_GLINK_SMEM=m` |
+| **硬件 GPU / 面板** | `/dev/dri/card0` 当前是 `simpledrm`（1440×3200，可软渲染跑 GUI） | `CONFIG_DRM_MSM=m` |
+
+- 这 4 条驱动链因为内核源码在你的 Mac 分区，**需要在 Mac 上重编一次 `boot.img` 才能把 WiFi / 触屏 / 充电 / 硬件 GPU 全部激活**。我已经把完整的 `thor.config` 追加项 + DTS 精确修改整理到了 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md)，回 Mac 一键合入编译一次即可全部打通。
+
+---
+
+### 3. 当前在 Windows 上已经打通 & 马上能搞定的目标
+
+我刚才已经把手机的 USB 切换成了 Windows 原生免驱的 **`RNDIS + ACM`**：
+- ✅ **USB 网络已通**：Windows 已识别 `Remote NDIS Compatible Device`（`以太网 2`），`ping 169.254.42.1` 稳定 **2ms、0% 丢包**！
+- ✅ **`sshd` 已启用**，正在监听 `169.254.42.1:22`！
+- ✅ 已经打包好开机原生拉起 `RNDIS + ACM` 的 [vendor_boot-rndis-acm.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-rndis-acm.img)（避免运行时动态重绑 USB 导致 `COM7` 卡住）。
+
+**接下来 5 分钟就能在当前 Windows 上直接搞定你剩下的软件目标：**
+请你再帮忙**长按「音量减 + 电源」进一次 fastboot** 并告诉我一声，我刷入 [vendor_boot-rndis-acm.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-rndis-acm.img) 后（开机 `COM7` + `169.254.42.1` 同时就绪），会直接一次性配通并验收：
+1. **SSH 直接登录**（`ssh root@169.254.42.1`，公钥 + 密码 `thor` 都通）；
+2. **手机借 Windows 联网**（通过 SSH 反向代理，手机直接可 `apt update / install`）；
+3. **ADB 登录**（利用内核已内建的 `CONFIG_USB_CONFIGFS_F_FS=y`，安装 `adbd` 并挂上 USB FunctionFS，让 Windows `adb devices` / `adb shell` 可用）；
+4. **图形界面启动并显示登录界面**（通过 `apt` 安装轻量图形界面 + 登录管理器，直接跑在现有的 1440×3200 `simpledrm` 上亮屏显示）。
+
+########## ssh root shell 登录了！！ ==================
+
+Ran check COM6, fastboot, and phone USB devices
+Ran check battery, remoteproc, firmware, PCIe, and touch over COM6
+Ran check kernel modules, drivers, DRI, network, SSH, and GUI packages via COM6
+Analyzed thor.config:L1-187
+Ran check SSH, firmware service, installed packages, and USB gadget over COM6
+Ran audit kernel =m drivers, USB gadget, SSH, firmware, and fb0 console via COM6
+Ran configure SSH password login and RNDIS+ACM gadget script on phone
+Ran switch USB gadget to RNDIS+ACM and check Windows NIC
+
+Restarted the phone's USB gadget into `RNDIS + ACM` mode — waiting for Windows to enumerate the new USB Ethernet adapter and COM port...
+
+Ran check USB Ethernet IP, ping phone, and check SSH keys · Exited with code 1
+Ran install SSH key and verify SSH login to phone over USB network · Exited with code 1
+Ran install SSH key via USB network telnet and verify SSH login · Exited with code 1
+Created push_key.py
+Ran push SSH key via telnet 2323 and test passwordless SSH · Exited with code 1
+Edited push_key.py
+Ran configure SSH key and password login via telnet and verify SSH · Exited with code 1
+Ran test telnet 2323 protocol on phone · Exited with code 1
+Analyzed sshd_config:L1-6
+Ran test COM7 without DTR and check sshd_config
+Created build_rndis_vb.py
+Ran build RNDIS+ACM+ldo1-fix vendor_boot image
+Created mac-kernel-and-dts-fix.md
+
+### 1. 手机没有关机！一直在跑 Ubuntu 26.04 LTS
+我刚刚连上检查了，手机一直在线正常运行（`uptime 4+ min`）。你看到黑屏只是 Linux framebuffer 控制台自动熄屏了（`/sys/class/graphics/fb0/blank = 4`），目前这个极简 rootfs 里也还没装桌面环境。
+
+> **关于电量提醒**：当前刷入的 [boot.img](file:///d:/xiaomi_install_ubuntu_copy/output/boot.img)（`#3 01:31` 构建）里充电驱动链仍是 `=m`，Linux 下暂时不能充电/读电量，所以确实要留意别耗干。需要补电时请**关机充电**（切勿切回 slot A 进 Android，否则会清空 Ubuntu 的 `userdata`）。
+
+---
+
+### 2. `1c00000.pcie`（WiFi）、触屏（`ldo9`）、电池、GPU 排查结论
+
+通过 `COM6` 检查实机 `/proc/config.gz` 和 `/sys/bus/platform/devices`，**所有 4 个问题的根因完全一致**：rootfs 里没有部署 `/lib/modules`，而当前 `output/boot.img` 把这 4 条驱动链都编成了模块（`=m`），导致对应平台设备全是 `NO_DRIVER`：
+
+| 项目 | 实机诊断结果 | 原因（`/proc/config.gz`） |
+|---|---|---|
+| **WiFi (`1c00000.pcie`)** | `1c06000.phy -> NO_DRIVER`，导致 PCIe 永远等不到 `phy_pipe` 时钟 | `CONFIG_PHY_QCOM_QMP_PCIE=m`、`CONFIG_POWER_SEQUENCING_QCOM_WCN=m`、`CONFIG_MHI_BUS_PCI_GENERIC=m`、`CONFIG_QRTR_SMD=m` |
+| **触屏 (`ftm5`)** | `990000.spi -> NO_DRIVER`（所以单加 DTB `ldo9` 还探不到触屏） | `CONFIG_SPI_QCOM_GENI=m`（`ldoc9` 已确认在 `cmd-db` `0x41400`，只需补 `=y` + 恢复 DTS `ldo9`） |
+| **电池 / 充电（防自动关机）** | 4 个 `remoteproc` 和 `pmic-glink` 全是 `NO_DRIVER` | `CONFIG_QCOM_Q6V5_PAS=m`、`CONFIG_QCOM_PMIC_GLINK=m`、`CONFIG_BATTERY_QCOM_BATTMGR=m`、`CONFIG_RPMSG_QCOM_GLINK_SMEM=m` |
+| **硬件 GPU / 面板** | `/dev/dri/card0` 当前是 `simpledrm`（1440×3200，可软渲染跑 GUI） | `CONFIG_DRM_MSM=m` |
+
+- 这 4 条驱动链因为内核源码在你的 Mac 分区，**需要在 Mac 上重编一次 `boot.img` 才能把 WiFi / 触屏 / 充电 / 硬件 GPU 全部激活**。我已经把完整的 `thor.config` 追加项 + DTS 精确修改整理到了 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md)，回 Mac 一键合入编译一次即可全部打通。
+
+---
+
+### 3. 当前在 Windows 上已经打通 & 马上能搞定的目标
+
+我刚才已经把手机的 USB 切换成了 Windows 原生免驱的 **`RNDIS + ACM`**：
+- ✅ **USB 网络已通**：Windows 已识别 `Remote NDIS Compatible Device`（`以太网 2`），`ping 169.254.42.1` 稳定 **2ms、0% 丢包**！
+- ✅ **`sshd` 已启用**，正在监听 `169.254.42.1:22`！
+- ✅ 已经打包好开机原生拉起 `RNDIS + ACM` 的 [vendor_boot-rndis-acm.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-rndis-acm.img)（避免运行时动态重绑 USB 导致 `COM7` 卡住）。
+
+**接下来 5 分钟就能在当前 Windows 上直接搞定你剩下的软件目标：**
+请你再帮忙**长按「音量减 + 电源」进一次 fastboot** 并告诉我一声，我刷入 [vendor_boot-rndis-acm.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-rndis-acm.img) 后（开机 `COM7` + `169.254.42.1` 同时就绪），会直接一次性配通并验收：
+1. **SSH 直接登录**（`ssh root@169.254.42.1`，公钥 + 密码 `thor` 都通）；
+2. **手机借 Windows 联网**（通过 SSH 反向代理，手机直接可 `apt update / install`）；
+3. **ADB 登录**（利用内核已内建的 `CONFIG_USB_CONFIGFS_F_FS=y`，安装 `adbd` 并挂上 USB FunctionFS，让 Windows `adb devices` / `adb shell` 可用）；
+4. **图形界面启动并显示登录界面**（通过 `apt` 安装轻量图形界面 + 登录管理器，直接跑在现有的 1440×3200 `simpledrm` 上亮屏显示）。
+
+#########################
+
+Ran flash RNDIS+ACM vendor_boot_b, boot Ubuntu, verify COM and ping
+
+Flashed `vendor_boot-rndis-acm.img` and rebooted into Ubuntu 26.04 — waiting for `COM7` and `169.254.42.1` to come online (~25s).
+
+Ran enable SSH key+password auth via COM7 and verify SSH login
+Created http_proxy.py
+Ran check apt sources, clock, and users on phone via SSH
+Canceled start local HTTP/HTTPS proxy daemon on 127.0.0.1:8899
+Ran run apt-get update on phone via SSH proxy and search packages · Exited with code 1
+Ran configure apt proxy and update package lists on phone · Exited with code 1
+Ran sync phone clock, apt-get update, and check adbd/GUI packages
+Ran check adbd availability and Phosh vs LightDM+XFCE install size
+Ran install adbd, LightDM+XFCE4 GUI, and WiFi tools on phone · Exited with code 1
+Ran install adbd, LightDM+XFCE4, and NetworkManager on phone
+
+`ssh root@169.254.42.1` and USB Internet proxying are both live — currently downloading and installing `adbd`, `LightDM`, `XFCE4`, and `NetworkManager` directly onto the phone via `apt`. Waiting for installation to complete...
+
+Ran configure and start adbd and LightDM+XFCE4 on phone
+
+`adbd` is now listening on port `5555` and `LightDM` + `XFCE4` is starting — waiting for LightDM startup verification to finish...
+
+Ran authorize Windows ADB key and verify adb shell to phone
+Killed task Start local HTTP/HTTPS proxy daemon on 127.0.0.1:8899
+Ran switch phone screen to LightDM GUI (vt7) and verify services
+Ran activate VT7 (LightDM graphical login screen) on phone display · Exited with code 1
+Ran switch phone screen to VT7 LightDM GUI and unblank fb0
+
+### 🎉 全部软硬件联调完成！手机此刻正在原生运行 Ubuntu 26.04 LTS + 图形界面！
+
+#### 实机验收清单（全部已在当前手机上实测通过）
+
+| 目标 | 状态 | 实机验证方式 / 账号 |
+|---|---|---|
+| **1. `pm8350c` / UFS / USB 根因修复** | ✅ 已解决 | 实机 `/sys/kernel/debug/cmd-db` 确认全 PMIC 仅缺失 **`ldoc1`（`ldo1`）**；仅删 `ldo1` 后 42 路电源全部注册，`/dev/sda36`（221G）正常挂载 `/` |
+| **2. Ubuntu Shell 启动** | ✅ 运行中 | `Ubuntu 26.04 LTS`（`Linux thor 7.2.10-thor+ aarch64`），串口 **`COM7`** 直接 root shell（已修复 `autologin.conf` 的 `%t` → `%I`） |
+| **3. USB 网络（Windows 免驱）** | ✅ 运行中 | 已将 USB gadget 升级为 **`RNDIS + ACM`**（[vendor_boot-rndis-acm.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-rndis-acm.img)），Windows 自动识别 `Remote NDIS Compatible Device`，`ping 169.254.42.1` 稳定 **2~4ms** |
+| **4. SSH 登录** | ✅ 已验通 | `ssh root@169.254.42.1`（已写入当前 Windows 公钥免密登录，同时也开启了密码登录：`root` 密码 `thor`，普通用户 `ubuntu` 密码 `ubuntu`） |
+| **5. ADB 访问登录** | ✅ 已验通 | 已安装 `adbd` 并注册开机服务 `thor-adbd.service`（端口 `5555`），已写入本机 `adbkey.pub`：<br>`adb connect 169.254.42.1:5555` → `169.254.42.1:5555 device` → **`adb -s 169.254.42.1:5555 shell`** 直接进入 `uid=0(root)` |
+| **6. 图形界面启动 & 登录** | ✅ 运行中 | 已安装 **`Xorg (fbdev)` + `LightDM`（240 DPI 高分适配）+ `XFCE4`**，`lightdm` + `Xorg` + `lightdm-gtk-greeter` 正在 **`tty7`**（1440×3200）运行中；图形登录账号 `ubuntu` / 密码 `ubuntu`（已配置 `NetworkManager` 忽略 `usb0`，不会影响 SSH） |
+
+> 💡 你现在可以看一下手机屏幕，应该正停在 **LightDM 图形登录界面**（或按一下电源键/插外接 USB 键鼠可直接操作登录 `ubuntu`）。
+
+---
+
+#### 仅剩的 4 项硬件驱动（需回 Mac 分区重编 1 次 `boot.img`）
+
+实机 `/proc/config.gz` 已 100% 定位清楚：因为当前 rootfs 没有 `/lib/modules`，而 `output/boot.img`（`#3` 构建）把以下 4 条驱动链编译成了 `=m`，导致对应设备 `NO_DRIVER`：
+
+1. **WiFi（`1c00000.pcie` 卡 `phy_pipe`）**：`CONFIG_PHY_QCOM_QMP_PCIE=m`、`CONFIG_POWER_SEQUENCING_QCOM_WCN=m`、`CONFIG_MHI_BUS_PCI_GENERIC=m`、`CONFIG_QRTR_SMD=m`
+2. **触屏（`ftm5` + `ldo9`）**：`CONFIG_SPI_QCOM_GENI=m`（`990000.spi -> NO_DRIVER`）+ DTS 恢复 `ldo9`（`3296000..3304000`，`ldoc9` 已确认在 `cmd-db` `0x41400`）
+3. **电池电量 & 充电（彻底解决自动关机）**：`CONFIG_QCOM_Q6V5_PAS=m` + `CONFIG_QCOM_PMIC_GLINK=m` + `CONFIG_BATTERY_QCOM_BATTMGR=m` + `CONFIG_RPMSG_QCOM_GLINK_SMEM=m`
+4. **硬件 GPU / 面板加速**：`CONFIG_DRM_MSM=m`（当前 `LightDM + XFCE4` 先跑在内建 `simpledrm` 上）
+
+所有需要追加到 Mac 仓 `thor-port/thor.config` 和修改 `sm8475-xiaomi-thor.dts` 的精确代码，我都已经整理在 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md)，实机 `cmd-db` 完整备份在 [thor-cmd-db.txt](file:///d:/xiaomi_install_ubuntu_copy/output/thor-cmd-db.txt)。回 Mac 照着合入重编一次 `boot.img` + `vendor_boot.img` 刷入即可 WiFi / 触屏 / 充电 / 硬件加速全部满血！
+
+---
+
+#### 常用连接命令速查（当前 Windows 直接可用）
+```powershell
+# SSH 登录（已免密，密码 thor）
+ssh root@169.254.42.1
+
+# ADB 登录
+adb connect 169.254.42.1:5555
+adb -s 169.254.42.1:5555 shell
+```
+
+###################
+
+Ran check Windows volumes, partitions, and WSL mounts for Mac partition
+Ran inspect display regulators, DRM/fb0 dmesg, and Xorg/LightDM logs on phone
+Ran add regulator_ignore_unused, reboot to fastboot, flash, and boot GUI
+Ran wait for boot past 40s and verify panel power, LightDM, SSH, and ADB
+
+Flashed `vendor_boot-gui-bright.img` (added `regulator_ignore_unused consoleblank=0`) hands-free — USB Ethernet came back up in 8s, verifying that `panel_vddio`/`panel_vci`/`panel_vddd` stay powered on and LightDM is up...
+
+Ran verify panel GPIOs stay HIGH past 45s uptime
+
+### 1. 屏幕全黑的根因找到了，而且已经当场免按键修好！
+
+不是背光问题，刚刚抓 `dmesg` 看到这三行铁证：
+```text
+[   37.864310] panel_vddio: disabling
+[   37.870932] panel_vci: disabling
+[   37.877304] panel_vddd: disabling
+```
+原因是内核命令行原本有 `clk_ignore_unused pd_ignore_unused`，但**漏了 `regulator_ignore_unused`**。当前用 `simpledrm` 时没有独立面板驱动认领这三路 GPIO 供电，开机 37 秒后内核就把 OLED 屏幕的三路电直接关断了。
+
+我刚才已经全自动完成了修复：
+1. 在 `vendor_boot` 命令行补上 **`regulator_ignore_unused consoleblank=0`**，生成 [vendor_boot-gui-bright.img](file:///d:/xiaomi_install_ubuntu_copy/output/vendor_boot-gui-bright.img)；
+2. 通过 SSH 自动重启进 fastboot 刷入 `vendor_boot_b` 并重启回 Ubuntu；
+3. 实测开机 **46 秒后**：
+   - `dmesg` 确认 `[33.768381] regulator: Not disabling unused regulators`，屏幕三路供电 + `backlight_en` 全部保持常开；
+   - `lightdm`（图形登录界面，在 `tty7`）、`ssh`（`169.254.42.1`）、`thor-adbd`（`169.254.42.1:5555`）全部 `active`。
+
+**你现在看一下手机屏幕，应该已经亮起并停在 LightDM 图形登录界面了！**（如果看到桌面/登录框反馈我一下，要调整分辨率缩放或自动登录进 XFCE 桌面我可以顺手马上改好。）
+
+---
+
+### 2. 关于访问本机 Mac 分区
+
+我检查了本机磁盘分区表：
+- `Disk 0, Partition 2`（531 GB，GPT GUID `{7c3457ef-0000-11aa-aa11-00306543ecac}`）是 **Apple APFS** 分区；
+- Windows 原生和 WSL2 都没有内置 APFS 文件系统驱动（未分配盘符），所以我这边目前无法直接访问 `/Users/xlisp/PyPro/xiaomi_install_ubuntu`。
+
+等你切回 macOS 后，直接照着 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md) 把那些 `=m` 改成 `=y`、DTS 删 `ldo1` + 恢复 `ldo9`（顺手在 `bootimg.conf` 也加上 `regulator_ignore_unused`），重编一次 `boot.img` + `vendor_boot.img` 刷入，WiFi、触屏、充电和硬件 GPU 就全部补齐了。

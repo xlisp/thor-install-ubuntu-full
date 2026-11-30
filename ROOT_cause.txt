@@ -416,3 +416,32 @@ Edited mac-kernel-and-dts-fix.md
 触屏当前无法响应是因为这版 `#3` 内核里 `CONFIG_SPI_QCOM_GENI=m`（`990000.spi -> NO_DRIVER`），所以单靠 DTB 还没法扫出触屏。我已经把今天所有新发现（包括刚刚解决黑屏的 `fw_devlink.sync_state=strict`、`regulator_ignore_unused`、删除误配 `regulator-backlight-en`，以及 `ldo1` 删除 / `ldo9` 恢复和全部缺失的 `=y` 驱动项）全部整理进了 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md)。回 Mac 按清单合入重编一次刷入，触屏、WiFi、充电和硬件 GPU 就能一次性全部打通！
 
 ############################
+
+Analyzed build-kernel-macos.sh:L1-53
+
+你只需要拷 **1 个核心目录 + 1 个小脚本** 过来就够了（不需要拷 NDK、不需要拷 `rootfs-staging`、也不需要拷 `.git`），我可以直接在本机的 **WSL2 (Ubuntu-24.04)** 里原生交叉编译出完整的 `boot.img` + `vendor_boot.img` 并直接刷机！
+
+### 需要拷贝的最小清单（来自 `/Users/xlisp/PyPro/xiaomi_install_ubuntu`）
+
+1. **`src/linux-diting/`**（必拷，内核源码树——去掉 `.git` 打包后只有约 **250 MB**）
+2. **`downloads/mkbootimg.py`**（建议顺手拷，几十 KB，用来原汁原味打包 Android v4 `boot.img`）
+3. *可选*：如果你在早上 06:40 之后改过 `thor-port/thor.config` 或 `thor-port/sm8475-xiaomi-thor.dts`，把 **`thor-port/`** 也一起打包带上；没改过的话我这边 `handoff/thor-port/` 里已经有最新份了。
+
+---
+
+### 回 macOS 后一行打包命令（推荐直接写到共用的 D 盘）
+
+把下面 `<D盘卷名>` 换成 macOS 下 `/Volumes/` 里对应你 `D:` 盘的名字（可以先 `ls /Volumes` 看一眼）：
+
+```bash
+tar --exclude='.git' -czf /Volumes/macwin/xiaomi_install_ubuntu_copy/linux-src.tar.gz \
+  -C /Users/xlisp/PyPro/xiaomi_install_ubuntu \
+  src/linux-diting downloads/mkbootimg.py
+```
+
+拷过来后直接把 `linux-src.tar.gz` 放到 `d:\xiaomi_install_ubuntu_copy\` 告诉我一声，我就在 WSL2 里帮你一次性改好 `thor.config` + `sm8475-xiaomi-thor.dts`（补齐 WiFi、触屏 `SPI+ldo9`、电池充电 `Q6V5_PAS+battmgr`、硬件 GPU `DRM_MSM` + 音频/蓝牙），编译出新的 `boot.img` 和 `vendor_boot.img` 并刷机验通！
+
+> ⚠️ 临切 macOS 前提醒一句：**手机别进 slot A 的 Android**（会清空 Ubuntu `userdata`）；如果电量偏低可以先长按电源关机充一会儿电。
+
+################
+

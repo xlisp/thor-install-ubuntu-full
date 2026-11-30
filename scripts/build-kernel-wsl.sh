@@ -41,9 +41,11 @@ if [ ! -d "$SRC" ]; then
     tar -xzf "$REPO/linux-src.tar.gz" -C "$WORK"
 fi
 
-# Sync thor DTS, panel driver, and full config from repo
+# Sync thor DTS, panel driver, DSI/PHY patches, and full config from repo
 cp "$REPO/output/sm8475-xiaomi-thor.dts" "$SRC/arch/arm64/boot/dts/qcom/sm8475-xiaomi-thor.dts"
 cp "$REPO/output/panel-xiaomi-l1-38-0c-0a.c" "$SRC/drivers/gpu/drm/panel/panel-xiaomi-l1-38-0c-0a.c"
+[ -f "$REPO/output/patches/dsi_host.c" ] && cp "$REPO/output/patches/dsi_host.c" "$SRC/drivers/gpu/drm/msm/dsi/dsi_host.c"
+[ -f "$REPO/output/patches/dsi_phy_7nm.c" ] && cp "$REPO/output/patches/dsi_phy_7nm.c" "$SRC/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c"
 grep -q "sm8475-xiaomi-thor.dtb" "$SRC/arch/arm64/boot/dts/qcom/Makefile" || \
     echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-thor.dtb' >> "$SRC/arch/arm64/boot/dts/qcom/Makefile"
 
@@ -82,7 +84,8 @@ fdtput -t s "$SIMPLEDRM_DTB" /soc@0/clock-controller@af00000 status disabled
 echo "=== 6. Pack boot-full.img and vendor_boot images ==="
 python3 "$MKBOOTIMG" \
     --header_version 4 \
-    --pagesize 4096 \
+    --os_version 12.0.0 \
+    --os_patch_level 2025-09 \
     --kernel "$IMG" \
     --output "$REPO/output/boot-full.img"
 

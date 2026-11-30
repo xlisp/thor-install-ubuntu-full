@@ -11,16 +11,17 @@
 | SoC | Qualcomm SM8475（骁龙 8+ Gen 1，taro 平台） |
 | 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM，保留于 Slot A） |
 | Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`） |
-| 主线内核 | ✅ `7.2.10-thor #4`（WSL2 全内建 `=y` 编译，[output/boot-full.img](output/boot-full.img)） |
-| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + 触摸 + WiFi + 软键盘 + SSH/ADB） |
+| 主线内核 | ✅ `7.2.10-thor #9`（WSL2 全内建 `=y` + 原生 Adreno 730 GPU/OLED 修复，[output/boot-full.img](output/boot-full.img)） |
+| 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板 |
+| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 软键盘 + SSH/ADB） |
 | 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |
 
-> **🎉 最新进展（2026-11-30）**：已成功在真机点亮原生 **Ubuntu 26.04 LTS + XFCE4 图形桌面**！
-> UFS（221 GB）、触摸屏（STM FTM5）、WiFi（QCA6490 `ath11k`）、电池/充电（ADSP `battmgr`）、Windows 免驱 USB RNDIS 网络与串口（`ssh root@169.254.42.1` / `COM7`）、ADB TCP 5555、触控软键盘（`onboard` + 顶栏一键 ⌨ 切换按钮）及常用开发工具（`git`/`vim`/`python3`/`ping`/`ifconfig` 等）均已实机可用。
+> **🎉 最新进展（2026-12-01）**：已彻底打通 **Adreno 730 GPU 硬件加速（OpenGL 4.6 / Glamor）与原生 1440×3200 三星 OLED 面板**，窗口拖动与打字丝滑流畅，并已预装 **RustDesk 1.5.3** 作为默认开机远程桌面！
+> UFS（221 GB）、原生 GPU+OLED、触摸屏（STM FTM5）、WiFi（QCA6490 `ath11k`）、电池/充电（ADSP `battmgr`）、Windows 免驱 USB RNDIS 网络与串口（`ssh root@169.254.42.1` / `COM7`）、ADB TCP 5555、触控软键盘（`onboard` + 顶栏一键 ⌨ 切换按钮）及常用开发工具均已实机可用；同时已为 Slot B 写入 GPT `successful=1` 防回退保护。
 >
-> - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B）：`.\scripts\flash-thor.ps1`
+> - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B，默认原生 GPU+OLED）：`.\scripts\flash-thor.ps1`（如需回退 `simpledrm` 传 `-Display SimpleDRM`）
 > - 完整点亮排坑记录、校验值与重装手册见：**[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**
-> - 底层原理专题文档（启动全链路 / USB 自举驱动 / 手机电源管理）见：**[docs/README.md](docs/README.md)**
+> - 底层原理专题文档（启动全链路 / USB 自举 / 电源管理 / **GPU+OLED 排坑全记录**）见：**[docs/README.md](docs/README.md)**
 > - 手机端全部自定义脚本与配置文件已归档在 **[phone-overlay/](phone-overlay/)**，自动化脚本见 **[scripts/](scripts/)**。
 
 ## 目录

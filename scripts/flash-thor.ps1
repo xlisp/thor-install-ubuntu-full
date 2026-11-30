@@ -36,8 +36,8 @@ param(
     [ValidateSet("BootOnly", "Full")]
     [string]$Mode = "BootOnly",
 
-    [ValidateSet("SimpleDRM", "NativeDRM")]
-    [string]$Display = "SimpleDRM",
+    [ValidateSet("NativeDRM", "SimpleDRM")]
+    [string]$Display = "NativeDRM",
 
     [switch]$DryRun
 )

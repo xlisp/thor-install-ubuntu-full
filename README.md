@@ -20,6 +20,7 @@
 >
 > - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B）：`.\scripts\flash-thor.ps1`
 > - 完整点亮排坑记录、校验值与重装手册见：**[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**
+> - 底层原理专题文档（启动全链路 / USB 自举驱动 / 手机电源管理）见：**[docs/README.md](docs/README.md)**
 > - 手机端全部自定义脚本与配置文件已归档在 **[phone-overlay/](phone-overlay/)**，自动化脚本见 **[scripts/](scripts/)**。
 
 ## 目录

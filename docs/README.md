@@ -1,0 +1,9 @@
+# 技术原理文档目录（`docs/`）
+
+本目录沉淀了 **Xiaomi 12S Ultra（`thor`，Qualcomm SM8475）原生 Ubuntu 26.04** 移植中最核心的底层系统原理，适合配合实操手册 [../BRINGUP-RECORD.md](../BRINGUP-RECORD.md) 与代码目录 [../scripts/](../scripts/)、[../phone-overlay/](../phone-overlay/) 一起阅读。
+
+| 文档 | 内容摘要 |
+| --- | --- |
+| **[01-boot-architecture.md](01-boot-architecture.md)** | **系统启动原理全链路**：从通电第 0ms 的 PBL/XBL/AOP → ABL 选槽位与 Continuous Splash 移交 → Linux 7.2.10 内核探测 → `initramfs` 救援与 `switch_root` → Ubuntu `systemd` + `thor-hw-bringup` → XFCE4 桌面与软键盘，附故障阶段定位对照表。 |
+| **[02-usb-bootstrap-driver.md](02-usb-bootstrap-driver.md)** | **USB 自举驱动与 Windows 免驱通信**：eUSB2 + NXP PTN3222 + DWC3 硬件依赖链、Linux ConfigFS 复合设备、为什么放弃 CDC NCM 改用 RNDIS+ACM + Microsoft OS 描述符（`MSFT100`）、零管理员权限 APIPA（`169.254.42.1/16`）直连、跨 `switch_root` 不断线与串口/NetworkManager 排坑。 |
+| **[03-power-management.md](03-power-management.md)** | **手机电源管理全解**：PMIC（6 颗芯片 37+ 路稳压器）、RPMh 与 AOP 跨核投票仲裁、`cmd-db` 真值表（`pm8350c` 缺 `ldo1` 死锁根因）、Power Domain / Clock / Interconnect 与 `fw_devlink.sync_state`（彻底讲清 `simpledrm` 12.7s/37s 黑屏与卡 Logo 原理）、ADSP + `pmic-glink` 电池充电以及后续低功耗优化路线。 |

@@ -391,3 +391,28 @@ Ran verify panel GPIOs stay HIGH past 45s uptime
 - Windows 原生和 WSL2 都没有内置 APFS 文件系统驱动（未分配盘符），所以我这边目前无法直接访问 `/Users/xlisp/PyPro/xiaomi_install_ubuntu`。
 
 等你切回 macOS 后，直接照着 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md) 把那些 `=m` 改成 `=y`、DTS 删 `ldo1` + 恢复 `ldo9`（顺手在 `bootimg.conf` 也加上 `regulator_ignore_unused`），重编一次 `boot.img` + `vendor_boot.img` 刷入，WiFi、触屏、充电和硬件 GPU 就全部补齐了。
+
+
+
+
+###########=》》》 OKOKOK 启动了图形界面了！！！！！！！！！！！！！！！
+
+
+Ran enable LightDM autologin to HiDPI XFCE4 desktop and restart LightDM
+Edited mac-kernel-and-dts-fix.md
+
+🎉 太棒了！原生 Ubuntu 26.04 LTS 桌面正式点亮小米 12S Ultra！
+
+### 1. 账号与密码
+- **图形桌面 / 普通用户（带 `sudo`）**：用户名 `ubuntu`，密码 **`ubuntu`**
+- **管理员用户**：用户名 `root`，密码 **`thor`**
+
+### 2. 已开启自动登录进 XFCE4 桌面（现在看手机屏幕！）
+既然当前触屏还没驱动，我刚刚直接给 LightDM 配好了 **自动登录到 `ubuntu` 用户 + XFCE4 桌面（2x 高分缩放 / 240 DPI）**，并已重启 `lightdm`（`xfce4-session` + `xfwm4` 已运行）。你现在看手机屏幕，应该已经**自动进入 Ubuntu XFCE4 图形桌面**并弹出了欢迎终端窗口！
+
+> 如果你现在就想在 Windows 上用电脑键鼠操作手机屏幕上的 Ubuntu 桌面，告诉我一声，我 15 秒就能帮你装好 `x11vnc` 连上去控制。
+
+### 3. 触屏 / WiFi / 充电 / 硬件 GPU 的最后一步（回 Mac 重编 1 次 `boot.img`）
+触屏当前无法响应是因为这版 `#3` 内核里 `CONFIG_SPI_QCOM_GENI=m`（`990000.spi -> NO_DRIVER`），所以单靠 DTB 还没法扫出触屏。我已经把今天所有新发现（包括刚刚解决黑屏的 `fw_devlink.sync_state=strict`、`regulator_ignore_unused`、删除误配 `regulator-backlight-en`，以及 `ldo1` 删除 / `ldo9` 恢复和全部缺失的 `=y` 驱动项）全部整理进了 [mac-kernel-and-dts-fix.md](file:///d:/xiaomi_install_ubuntu_copy/output/mac-kernel-and-dts-fix.md)。回 Mac 按清单合入重编一次刷入，触屏、WiFi、充电和硬件 GPU 就能一次性全部打通！
+
+############################

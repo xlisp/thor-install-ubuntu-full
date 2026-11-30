@@ -1,0 +1,23 @@
+#!/bin/sh
+sleep 1
+gsettings set org.gnome.desktop.interface toolkit-accessibility true 2>/dev/null || true
+gsettings set org.onboard layout '/usr/share/onboard/layouts/Compact.onboard' 2>/dev/null || true
+gsettings set org.onboard start-minimized false 2>/dev/null || true
+gsettings set org.onboard show-status-icon true 2>/dev/null || true
+gsettings set org.onboard.auto-show enabled true 2>/dev/null || true
+gsettings set org.onboard.auto-show hide-on-key-press false 2>/dev/null || true
+gsettings set org.onboard.auto-show tablet-mode-detection-enabled false 2>/dev/null || true
+gsettings set org.onboard.auto-show keyboard-device-detection-enabled false 2>/dev/null || true
+gsettings set org.onboard.icon-palette in-use false 2>/dev/null || true
+gsettings set org.onboard.window docking-enabled true 2>/dev/null || true
+gsettings set org.onboard.window docking-edge 'bottom' 2>/dev/null || true
+gsettings set org.onboard.window docking-shrink-workarea true 2>/dev/null || true
+gsettings set org.onboard.window force-to-top true 2>/dev/null || true
+gsettings set org.onboard.window.portrait dock-height 440 2>/dev/null || true
+
+# Launch onboard and show it immediately on login
+onboard &
+ONBOARD_PID=$!
+sleep 1.5
+/usr/local/bin/thor-toggle-kb --show >/dev/null 2>&1 || true
+wait "$ONBOARD_PID"

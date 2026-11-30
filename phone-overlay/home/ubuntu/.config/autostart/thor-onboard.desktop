@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Thor Onboard Keyboard
+Exec=/usr/local/bin/thor-start-onboard
+Hidden=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true

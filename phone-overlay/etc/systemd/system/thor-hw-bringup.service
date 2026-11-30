@@ -1,0 +1,12 @@
+[Unit]
+Description=Thor hardware bring-up (ADSP battery/charging + ath11k WiFi after rootfs mount)
+After=local-fs.target
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/thor-hw-bringup
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

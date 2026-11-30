@@ -1,0 +1,8 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=软键盘
+Comment=弹出或隐藏屏幕键盘
+Icon=onboard
+Exec=/usr/local/bin/thor-toggle-kb
+Terminal=false

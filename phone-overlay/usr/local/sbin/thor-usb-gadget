@@ -1,0 +1,66 @@
+#!/bin/sh
+set -e
+G=/sys/kernel/config/usb_gadget/thor
+ADDR="172.16.42.1/24"
+
+start() {
+	[ -d /sys/kernel/config/usb_gadget ] || mount -t configfs none /sys/kernel/config 2>/dev/null || true
+	udc=""
+	for u in /sys/class/udc/*; do [ -e "$u" ] && { udc="${u##*/}"; break; }; done
+	[ -n "$udc" ] || { echo "no UDC" >&2; return 1; }
+	[ -d "$G" ] && { configure; return 0; }
+
+	mkdir -p "$G"
+	echo 0x1d6b > "$G/idVendor"
+	echo 0x0105 > "$G/idProduct"
+	echo 0x0200 > "$G/bcdUSB"
+	echo 0xEF > "$G/bDeviceClass"
+	echo 0x02 > "$G/bDeviceSubClass"
+	echo 0x01 > "$G/bDeviceProtocol"
+
+	mkdir -p "$G/strings/0x409"
+	echo "Xiaomi" > "$G/strings/0x409/manufacturer"
+	echo "Thor Ubuntu" > "$G/strings/0x409/product"
+	echo "thor01" > "$G/strings/0x409/serialnumber"
+
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "RNDIS + ACM" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 500 > "$G/configs/c.1/MaxPower"
+
+	mkdir -p "$G/functions/rndis.usb0" "$G/functions/acm.GS0"
+	echo "RNDIS" > "$G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id"
+	echo "5162001" > "$G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id"
+
+	echo 1 > "$G/os_desc/use"
+	echo 0xcd > "$G/os_desc/b_vendor_code"
+	echo "MSFT100" > "$G/os_desc/qw_sign"
+
+	ln -s "$G/functions/rndis.usb0" "$G/configs/c.1/"
+	ln -s "$G/functions/acm.GS0" "$G/configs/c.1/"
+	ln -s "$G/configs/c.1" "$G/os_desc/"
+
+	echo "$udc" > "$G/UDC"
+	configure
+}
+
+configure() {
+	ifname="$(cat "$G/functions/rndis.usb0/ifname" 2>/dev/null || echo usb0)"
+	ip link set "$ifname" up 2>/dev/null || true
+	ip addr replace "$ADDR" dev "$ifname" 2>/dev/null || true
+	ip addr add 169.254.42.1/16 dev "$ifname" 2>/dev/null || true
+}
+
+stop() {
+	[ -d "$G" ] || return 0
+	echo "" > "$G/UDC" 2>/dev/null || true
+	rm -f "$G/os_desc/c.1" "$G/configs/c.1/rndis.usb0" "$G/configs/c.1/acm.GS0" 2>/dev/null || true
+	rmdir "$G/configs/c.1/strings/0x409" "$G/configs/c.1" \
+		"$G/functions/rndis.usb0" "$G/functions/acm.GS0" \
+		"$G/strings/0x409" "$G" 2>/dev/null || true
+}
+
+case "${1:-}" in
+start) start ;;
+stop) stop ;;
+*) echo "usage: $0 start|stop" >&2; exit 2 ;;
+esac

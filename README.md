@@ -9,11 +9,18 @@
 | --- | --- |
 | 设备 | Xiaomi 12S Ultra（2203121C，代号 `thor`） |
 | SoC | Qualcomm SM8475（骁龙 8+ Gen 1，taro 平台） |
-| 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM） |
-| Bootloader | 初始锁定；需小米社区 App 申请解锁（72h 等待期） |
-| 主线内核 | 7.2.10 stable（royka1/linux-diting 树 + thor 移植补丁） |
-| 用户态 | Ubuntu 26.04 LTS `resolute` arm64 |
-| 工作目录 | `/Users/xlisp/PyPro/xiaomi_install_ubuntu`（macOS 宿主交叉编译） |
+| 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM，保留于 Slot A） |
+| Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`） |
+| 主线内核 | ✅ `7.2.10-thor #4`（WSL2 全内建 `=y` 编译，[output/boot-full.img](output/boot-full.img)） |
+| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + 触摸 + WiFi + 软键盘 + SSH/ADB） |
+| 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |
+
+> **🎉 最新进展（2026-11-30）**：已成功在真机点亮原生 **Ubuntu 26.04 LTS + XFCE4 图形桌面**！
+> UFS（221 GB）、触摸屏（STM FTM5）、WiFi（QCA6490 `ath11k`）、电池/充电（ADSP `battmgr`）、Windows 免驱 USB RNDIS 网络与串口（`ssh root@169.254.42.1` / `COM7`）、ADB TCP 5555、触控软键盘（`onboard` + 顶栏一键 ⌨ 切换按钮）及常用开发工具（`git`/`vim`/`python3`/`ping`/`ifconfig` 等）均已实机可用。
+>
+> - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B）：`.\scripts\flash-thor.ps1`
+> - 完整点亮排坑记录、校验值与重装手册见：**[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**
+> - 手机端全部自定义脚本与配置文件已归档在 **[phone-overlay/](phone-overlay/)**，自动化脚本见 **[scripts/](scripts/)**。
 
 ## 目录
 
@@ -381,25 +388,37 @@ apt install phosh phoc phosh-mobile-settings   # 电话壳
 
 ## 12. 当前状态与已知限制
 
-| 阶段 | 状态 |
-| --- | --- |
-| 可行性调研 / 硬件逆向 | ✅ 完成 |
-| 面板驱动 / 设备树 / 配置 | ✅ 完成，DTB 13 项校验通过 |
-| 内核编译 | ✅ Image 61M + DTB |
-| rootfs / boot 镜像 | ✅ 三件套就绪并过校验 |
-| Bootloader 解锁 | ⏳ 等待小米社区 72h（唯一阻塞项） |
-| 刷机 / 首启点亮 | ⬜ 待解锁后执行 |
+> 完整排坑过程、镜像 SHA-256 与 Windows / WSL2 重刷指南请直接查看 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**。
 
-**预期首发状态**（对标 diting bring-up 轨迹）：屏幕点亮（simplefb → 面板 DCS 初始化）、
-USB NCM 网络与串口、UFS 根文件系统、触摸；WiFi/BT/音频/调制解调器随固件提取
-逐步点亮；摄像头（IMX989 大底 + 多摄）是长期工作。
+| 阶段 | 状态 | 说明 |
+| --- | --- | --- |
+| 可行性调研 / 硬件逆向 | ✅ 完成 | 从厂商 DTB 与实机 `cmd-db` 提取完整板级参数 |
+| Bootloader 解锁 & 刷机点亮 | ✅ 完成 | Slot B 稳定运行 `Linux 7.2.10-thor #4` + Ubuntu 26.04 LTS（221 GB） |
+| UFS / USB RNDIS+ACM / SSH / ADB | ✅ 已验证 | Windows 免驱 RNDIS（`ssh root@169.254.42.1`）+ `COM7` 串口 + `adb 169.254.42.1:5555` |
+| 屏幕 / 触摸 / 桌面 / 软键盘 | ✅ 已验证 | `simpledrm` 亮屏 + XFCE4（2x 缩放 / 96 DPI / 无合成）+ STM FTM5 触摸 + `onboard`（顶栏 ⌨ 按钮一键开关） |
+| WiFi / 电池充电 / 开发工具 | ✅ 已验证 | QCA6490 `ath11k`（`wlp1s0` + `thor-wifi-ui`）、ADSP `battmgr`、`git`/`vim`/`python3`/`ping`/`ifconfig` |
+| Adreno 730 GPU + 120Hz 原生面板 | ⏸ 延后 | GPU（FD730 OpenGL 4.6 + GMU）与 DSI-1 120Hz 已通，待排查 `gpio106` 复位后三星 OLED 未发光 |
+| X 轴线性马达（AW8697） | ⏸ 延后 | 已实机验证 `i2c2` `0x5a` 芯片 ID 为 `0x97`（AW8697），暂未接入键盘震动 |
 
-**已知限制**：
-- 首版无 initramfs，依赖 root= 直挂（UFS/ext4 已内建）
-- netfilter TCPMSS/REJECT 目标缺失（APFS 卷文件撞名，见 §6）
-- PM8010 显示 PMIC 未建模（thor 独有，暂无消费者）
-- rootfs 内 inode 属主为首启 chown 纠偏（构建宿主无 sudo）
-- LTPO 多档刷新率仅实现 60/120 两档
+**快捷重刷（Windows PowerShell，严格锁定 Slot B）**：
+
+```powershell
+# 仅重刷内核与 DTB（保留全部 Ubuntu 数据）
+.\scripts\flash-thor.ps1
+
+# 彻底重装（连 userdata 初始 rootfs 一起重置，需手动二次确认）
+.\scripts\flash-thor.ps1 -Mode Full
+
+# 在 WSL2 重新编译内核与镜像
+wsl -d Ubuntu-24.04 -u root bash /mnt/d/xiaomi_install_ubuntu_copy/scripts/build-kernel-wsl.sh
+```
+
+> ⚠️ **安全警告**：切勿刷写 `boot_a` / `vendor_boot_a` 或执行 `fastboot set_active a`，启动 Slot A 的 HyperOS 会自动格式化 `userdata` 并清空 Ubuntu！
+
+**当前已知限制**：
+- 当前日常桌面使用 `simpledrm`（软渲染，已关闭 `xfwm4` 合成器降低卡顿）；原生 Adreno 730 + 120Hz OLED 留待后续排查 `vendor_boot-full-drm.img`
+- 音频拓扑（AudioReach）、蜂窝基带（5G/通话）、相机（IMX989）、屏下指纹与 NFC 尚未接入
+- 历史 `output/boot.img` 与 `output/vendor_boot.img` 为早期 macOS 首版，**日常刷机请使用 `output/boot-full.img` 与 `output/vendor_boot-full-simpledrm.img`**
 
 ## 13. 硬件点亮路线图：刷入后什么能用？
 

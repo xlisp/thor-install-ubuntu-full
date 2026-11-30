@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+import subprocess, threading
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
+
+
+class WifiApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="WiFi 网络连接")
+        self.set_default_size(640, 760)
+        self.set_border_width(14)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(vbox)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.status_lbl = Gtk.Label(label="正在扫描 WiFi...")
+        self.status_lbl.set_xalign(0)
+        top.pack_start(self.status_lbl, True, True, 0)
+
+        refresh_btn = Gtk.Button(label="刷新扫描")
+        refresh_btn.connect("clicked", lambda *_: self.scan())
+        top.pack_end(refresh_btn, False, False, 0)
+        vbox.pack_start(top, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-selected", self.on_select)
+        scroll.add(self.listbox)
+        vbox.pack_start(scroll, True, True, 0)
+
+        self.ssid_entry = Gtk.Entry()
+        self.ssid_entry.set_placeholder_text("点选上方 WiFi 或手动输入名称")
+        vbox.pack_start(self.ssid_entry, False, False, 0)
+
+        self.pass_entry = Gtk.Entry()
+        self.pass_entry.set_placeholder_text("输入 WiFi 密码（无密码留空）")
+        self.pass_entry.set_visibility(True)
+        vbox.pack_start(self.pass_entry, False, False, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        kb_btn = Gtk.Button(label="弹出键盘")
+        kb_btn.connect("clicked", lambda *_: subprocess.Popen(["/usr/local/bin/thor-toggle-kb", "--show"]))
+        btns.pack_start(kb_btn, False, False, 0)
+
+        conn_btn = Gtk.Button(label="连接 WiFi")
+        conn_btn.get_style_context().add_class("suggested-action")
+        conn_btn.connect("clicked", self.on_connect)
+        btns.pack_end(conn_btn, True, True, 0)
+        vbox.pack_start(btns, False, False, 0)
+
+        self.scan()
+
+    def on_select(self, _box, row):
+        if row and hasattr(row, "ssid"):
+            self.ssid_entry.set_text(row.ssid)
+
+    def scan(self):
+        self.status_lbl.set_text("正在扫描附近 WiFi...")
+
+        def worker():
+            cur = subprocess.run(["nmcli", "-t", "-f", "ACTIVE,SSID", "dev", "wifi"],
+                                 capture_output=True, text=True).stdout
+            active = ""
+            for ln in cur.splitlines():
+                if ln.startswith("yes:"):
+                    active = ln.split(":", 1)[1]
+            r = subprocess.run(["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"],
+                               capture_output=True, text=True)
+            seen = {}
+            for ln in r.stdout.splitlines():
+                parts = ln.split(":")
+                if len(parts) < 3 or not parts[0]:
+                    continue
+                ssid, sig, sec = parts[0], int(parts[1] or 0), parts[2]
+                if ssid not in seen or sig > seen[ssid][0]:
+                    seen[ssid] = (sig, sec)
+            items = sorted(seen.items(), key=lambda x: -x[1][0])
+            GLib.idle_add(self.populate, items, active)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def populate(self, items, active):
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+        ip = subprocess.run(["sh", "-c", "ip -4 -o addr show wlp1s0 | awk '{print $4}'"],
+                            capture_output=True, text=True).stdout.strip()
+        if active:
+            self.status_lbl.set_text(f"已连接: {active} ({ip or '获取IP中'})")
+        else:
+            self.status_lbl.set_text(f"找到 {len(items)} 个 WiFi（点击选择）")
+        for ssid, (sig, sec) in items:
+            row = Gtk.ListBoxRow()
+            row.ssid = ssid
+            mark = " [已连]" if ssid == active else ""
+            lbl = Gtk.Label(label=f"  {ssid}{mark}    ({sig}%  {sec or 'Open'})")
+            lbl.set_xalign(0)
+            lbl.set_margin_top(10)
+            lbl.set_margin_bottom(10)
+            row.add(lbl)
+            self.listbox.add(row)
+        self.listbox.show_all()
+
+    def on_connect(self, *_):
+        ssid = self.ssid_entry.get_text().strip()
+        pwd = self.pass_entry.get_text()
+        if not ssid:
+            self.status_lbl.set_text("请先选择一个 WiFi")
+            return
+        self.status_lbl.set_text(f"正在连接 {ssid} ...")
+
+        def worker():
+            cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+            if pwd:
+                cmd += ["password", pwd]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            msg = (r.stdout or r.stderr).strip()
+            GLib.idle_add(self.status_lbl.set_text, msg[:120] or ("连接成功" if r.returncode == 0 else "连接失败"))
+            if r.returncode == 0:
+                GLib.idle_add(self.scan)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    win = WifiApp()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

@@ -18,17 +18,17 @@
 
 | 模块 | 状态 | 实测详情 |
 | --- | --- | --- |
-| 内核 | ✅ 可用 | `Linux thor 7.2.10-thor #4 SMP PREEMPT aarch64`（WSL2 交叉编译，核心驱动全内建 `=y`） |
+| 内核 | ✅ 可用 | `Linux thor 7.2.10-thor #9 SMP PREEMPT aarch64`（WSL2 全内建 `=y` + 原生 GPU/OLED 修复） |
 | 系统与磁盘 | ✅ 可用 | 原生 Ubuntu 26.04 LTS `resolute` arm64，独占 `/dev/sda36`（UFS `userdata`，可用约 221 GB） |
-| 屏幕显示 | ✅ 可用 | `simpledrm` 1440×3200（ABL continuous-splash 保活）+ Xorg `fbdev` + XFCE4（2x 缩放 / 96 DPI） |
+| 屏幕与 GPU 加速 | ✅ 可用 | **原生 Adreno 730（`freedreno FD730` OpenGL 4.6 + GMU v4.0.7）+ Xorg `modesetting`/Glamor + 三星 1440×3200 OLED（60Hz，DSC 720×50，1.36 Gbit/s）** |
+| 远程桌面 | ✅ 可用 | **RustDesk 1.5.3（arm64）**，`rustdesk.service` 常驻 + 开机默认自启 GUI + 桌面快捷方式 |
 | 触摸屏 | ✅ 可用 | `STM FTM5 Touchscreen`（`&spi4` `990000.spi` + `ldo9` 3.3V，`/dev/input/event2`） |
 | 屏幕软键盘 | ✅ 可用 | `onboard` 竖屏停靠底部 + 顶栏右侧永久 **⌨ 键盘按钮**一键显隐 + 桌面与 WiFi 界面联动 |
 | WiFi | ✅ 可用 | Qualcomm QCA6490（`1c00000.pcie` + `ath11k_pci`，`wlp1s0`），支持顶栏与 `thor-wifi-ui` 触控配网 |
 | 电池与充电 | ✅ 可用 | `adsp` remoteproc + `pmic-glink` + `qcom-battmgr-bat`（实时电量与充放电状态正常） |
 | USB 调试通道 | ✅ 可用 | Windows 免驱复合设备：**RNDIS 网卡**（`169.254.42.1` / `172.16.42.1`）+ **ACM 串口**（`COM7`） |
-| 远程连接 | ✅ 可用 | `ssh root@169.254.42.1`（免密公钥 / 密码 `thor`）+ `adb connect 169.254.42.1:5555` |
-| 常用开发工具 | ✅ 已装 | `ping`、`ifconfig`、`dig`、`curl`、`wget`、`git`、`vim`、`python3`/`pip3`/`venv`、`htop`、`tmux`、`lsof` 等 |
-| Adreno 730 GPU / 120Hz OLED | ⏸ 延后 | GPU（`freedreno FD730` OpenGL 4.6 + GMU）与 DSI-1 120Hz 已通，但复位后三星 OLED 未发光（见 §6.1） |
+| 远程连接 | ✅ 可用 | `ssh root@169.254.42.1`（免密公钥 / 密码 `thor`）+ `adb connect 169.254.42.1:5555` + RustDesk |
+| 槽位安全保护 | ✅ 已加固 | `boot_b` 主/备 GPT 属性已设为 `0x007f`（`successful=1, tries=7`），`misc` BCB 已清空，防误回退 Slot A |
 | X 轴线性马达震动 | ⏸ 延后 | 已验证 `i2c2` `0x5a` 芯片为 Awinic `AW8697`（`reg 0x00 = 0x97`），暂未接入键盘（见 §6.2） |
 
 ---
@@ -39,9 +39,10 @@
 
 | 文件 | 大小 | SHA-256 | 用途 |
 | --- | --- | --- | --- |
-| `output/boot-full.img` | 72,065,024 B | `160cbece51a1bcba83887bfadd7054592d1ad03ebaf5c5060208573e8b58213f` | **当前在用** `boot_b`（Linux 7.2.10-thor `#4` 全内建内核） |
-| `output/vendor_boot-full-simpledrm.img` | 1,200,128 B | `c727995b4a27ca22fdb6e3651332c0ba97d0d3f5c5be12bcba5c5f7911f3e0e2` | **当前在用** `vendor_boot_b`（禁用 `mdss`+`dispcc`，稳定亮屏） |
-| `output/vendor_boot-full-drm.img` | 1,200,128 B | `23183e0ca1ad2bf4f9e3cc69c9881ea656599a783a869b714ec6b29d05aceb1e` | 实验用 `vendor_boot_b`（开启原生 Adreno 730 GPU + OLED，目前黑屏） |
+| `output/boot-full.img` | 72,065,024 B | `d4b4c2ab93b2f062e156f5e879b5053ea5958760529a5f1f3565f2bc3db3226a` | **当前在用** `boot_b`（Linux 7.2.10-thor `#9` 原生 GPU+OLED 正式版） |
+| `output/vendor_boot-full-drm.img` | 1,200,128 B | `23183e0ca1ad2bf4f9e3cc69c9881ea656599a783a869b714ec6b29d05aceb1e` | **当前在用** `vendor_boot_b`（开启原生 Adreno 730 GPU + OLED，默认亮屏） |
+| `output/vendor_boot-full-simpledrm.img` | 1,200,128 B | `c727995b4a27ca22fdb6e3651332c0ba97d0d3f5c5be12bcba5c5f7911f3e0e2` | 备用 `vendor_boot_b`（禁用 `mdss`+`dispcc` 回退 `simpledrm` 软渲染） |
+| `output/boot-full-v4-backup.img` | 72,065,024 B | `160cbece51a1bcba83887bfadd7054592d1ad03ebaf5c5060208573e8b58213f` | 备份旧版 `#4` 内核 |
 | `output/initramfs-rndis.cpio.gz` | 1,065,494 B | `ca65336927b7ce3515f7f6025f9cb225cd4008daf8cee2eb1f48699ab611579f` | Windows 免驱 RNDIS+ACM + `-hupcl` 救援串口 initramfs |
 | `output/rootfs-sparse.img` | 553,648,564 B | `fddabbe3afaa66476f8c714d5b02b2a04c926e4441a2afe17ba805ef295e667d` | Ubuntu 26.04 初始稀疏根文件系统（仅彻底重装时刷入 `userdata`） |
 | `output/sm8475-xiaomi-thor.dts` | 27 KB | — | 修正后的 `thor` 设备树源码 |
@@ -230,12 +231,15 @@ xiaomi_install_ubuntu_copy/
 
 ## 6. 后续待续项目（已探明硬件信息，供下一阶段直接接着做）
 
-### 6.1 Adreno 730 硬件 GPU + 120Hz 原生 OLED 面板
+### 6.1 ✅ Adreno 730 硬件 GPU + 原生 1440×3200 OLED 面板（已解决！）
 
-- **已完成**：
-  - 从手机 `super`（`/dev/sda28`，`vendor_a` EROFS 偏移 `5705302016`）只读提取了 Adreno 730 固件（`a730_sqe.fw`、`gmu_gen70000.bin`、`a730_zap.*`）。
-  - 使用 `vendor_boot-full-drm.img` + `boot-full.img`（已包含 `dsi_host.c` 的 `slice_per_pkt=2` 修复及 `panel-xiaomi-l1-38-0c-0a.c` 的 `slice_height=25` / `first_line_bpg_offset=12` / `MIPI_DSI_FMT_RGB101010` 修正）实测：**Adreno 730 (`freedreno FD730` OpenGL 4.6, `Accelerated: yes`, GMU v4.0.7) 与 `DSI-1 1440x3200 @ 120Hz` 均成功 probe，`vsync` 正常递增，`underrun: 0`**。
-- **待攻克唯一问题**：面板驱动对 `gpio106` 执行硬件复位并下发 DCS 初始化序列后，三星 OLED DDIC 未发光（黑屏，但系统与 SSH 完全正常）。后续重点排查：PM8010 / `panel_vddd` 供电状态、DCS `0x51` 背光与 `0x53`/`0x29` 序列、或 DSC PPS 参数差异。
+详见专题文档 **[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)**。核心突破是通过 `/dev/mem` 逐寄存器比对 ABL 亮屏现场与主线黑屏现场，共修复 6 项底层缺陷：
+1. `dsi_host.c`：`REG_DSI_COMMAND_COMPRESSION_MODE_CTRL2` 改为写入单分片宽度 `dsc->slice_chunk_size`（`720 / 0x2d0`，原代码误写 `1440 / 0x5a0`）并清零 `CTRL` 高 16 位；
+2. `dsi_phy_7nm.c`：SM8475 DSI PHY `v4.3.2`（`REVISION_ID0 = 0x25`）的 `VREG_CTRL_0` 修正为与 ABL 一致的 `0x44`（原主线为 `0x53`）；
+3. `panel-xiaomi-l1-38-0c-0a.c`：`dsi->format` 改为与 ABL 一致的 `MIPI_DSI_FMT_RGB888`，配合 `XIAOMI_L1_PCLK = 226666667` / `HFP` 精准命中 `1.36 Gbit/s`（`1359.7 MHz`），并将 DSC RC 表修正为 VESA 1.1 10bpc/8bpp；
+4. `panel-xiaomi-l1-38-0c-0a.c`：`ctx->dsc.slice_height` 改为 **`50`**（匹配原厂 `thor.dts` 与 ABL），彻底消除 25px 水平百叶窗花屏；
+5. `panel-xiaomi-l1-38-0c-0a.c`：默认启用 `skip_init=true`（复用 ABL 已点亮的 DDIC 状态并在 `unprepare` 中加保护，同时保留修好 `0x9e` 129B 长度与指令顺序的 `xiaomi_l1_on()`）；
+6. Xorg 改用 `modesetting` 自动启用 `glamor`（`FD730` OpenGL 4.6），并同步安装 **RustDesk 1.5.3** 与完成 Slot B `boot_b` GPT `successful=1` 防回退保护。
 
 ### 6.2 X 轴线性马达震动（AW8697）
 

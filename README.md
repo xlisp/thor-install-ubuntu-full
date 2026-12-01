@@ -11,17 +11,22 @@
 | SoC | Qualcomm SM8475（骁龙 8+ Gen 1，taro 平台） |
 | 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM，保留于 Slot A） |
 | Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`） |
-| 主线内核 | ✅ `7.2.10-thor #9`（WSL2 全内建 `=y` + 原生 Adreno 730 GPU/OLED 修复，[output/boot-full.img](output/boot-full.img)） |
-| 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板 |
-| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 软键盘 + SSH/ADB） |
+| 主线内核 | ✅ `7.2.10-thor`（全内建 `=y`：原生 Adreno 730 GPU/OLED + USB OTG 全外设 + 5G IPA/RmNet/RMTFS，[output/boot-full.img](output/boot-full.img)） |
+| 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板（[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
+| 5G 移动网络 | ✅ **Snapdragon X65 5G NR SA + IPA v5.1 + QMAPv5 双栈（IPv4/IPv6）**，开机自动联网、断 WiFi 自动切换、室内实测 103.4 Mbps / 34.9 ms（[docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)） |
+| USB OTG | ✅ **Type-C 双角色（Host ↔ Device）**，UCSI 自动切换，内置 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口驱动（[docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
+| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + 软键盘 + SSH/ADB） |
 | 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |
 
-> **🎉 最新进展（2026-12-01）**：已彻底打通 **Adreno 730 GPU 硬件加速（OpenGL 4.6 / Glamor）与原生 1440×3200 三星 OLED 面板**，窗口拖动与打字丝滑流畅，并已预装 **RustDesk 1.5.3** 作为默认开机远程桌面！
-> UFS（221 GB）、原生 GPU+OLED、触摸屏（STM FTM5）、WiFi（QCA6490 `ath11k`）、电池/充电（ADSP `battmgr`）、Windows 免驱 USB RNDIS 网络与串口（`ssh root@169.254.42.1` / `COM7`）、ADB TCP 5555、触控软键盘（`onboard` + 顶栏一键 ⌨ 切换按钮）及常用开发工具均已实机可用；同时已为 Slot B 写入 GPT `successful=1` 防回退保护。
+> **🎉 最新进展（2026-12-01）**：
+> - **GPU 与原生 OLED**：已彻底打通 **Adreno 730 GPU 硬件加速（OpenGL 4.6 / Glamor）与原生 1440×3200 三星 OLED 面板**，窗口拖动与打字丝滑流畅，并已预装 **RustDesk 1.5.3**；
+> - **5G 手机蜂窝流量**：已打通 **Snapdragon X65 基带 + IPA v5.1 + RmNet QMAPv5 + RMTFS/TQFTPSERV/ModemManager/NetworkManager**，开机零干预自动注册 **5G NR SA（`n41` 100MHz）**、获取 IPv4/IPv6 双栈地址，断 WiFi 自动切 5G（实测 `ping` 34.9 ms、室内 8 线程 103.4 Mbps 零丢包），桌面自带 **`5G 移动数据`** 触屏管理工具（支持一键换卡切四大运营商 APN）；
+> - **USB OTG 外设**：已打通 Type-C UCSI 自动主从切换，插 U 盘自动挂载 `/media/ubuntu/`、直连 ESP32 串口免权限、切回电脑自动恢复 USB 调试网卡；
+> - **基础硬件全通**：UFS（221 GB）、触摸屏（STM FTM5）、WiFi（QCA6490 `ath11k`）、电池/充电（ADSP `battmgr`）、Windows 免驱 USB RNDIS 网络与串口（`ssh root@169.254.42.1` / `COM7`）、ADB TCP 5555、触控软键盘（`onboard` + 顶栏一键 ⌨ 切换按钮）均已实机稳定可用，且已为 Slot B 写入 GPT `successful=1` 防回退保护。
 >
 > - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B，默认原生 GPU+OLED）：`.\scripts\flash-thor.ps1`（如需回退 `simpledrm` 传 `-Display SimpleDRM`）
 > - 完整点亮排坑记录、校验值与重装手册见：**[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**
-> - 底层原理专题文档（启动全链路 / USB 自举 / 电源管理 / **GPU+OLED 排坑全记录**）见：**[docs/README.md](docs/README.md)**
+> - 底层原理专题文档（启动全链路 / USB 自举 / 电源管理 / **GPU+OLED** / **USB OTG** / **5G 蜂窝流量**）见：**[docs/README.md](docs/README.md)**
 > - 手机端全部自定义脚本与配置文件已归档在 **[phone-overlay/](phone-overlay/)**，自动化脚本见 **[scripts/](scripts/)**。
 
 ## 目录
@@ -390,23 +395,29 @@ apt install phosh phoc phosh-mobile-settings   # 电话壳
 
 ## 12. 当前状态与已知限制
 
-> 完整排坑过程、镜像 SHA-256 与 Windows / WSL2 重刷指南请直接查看 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**。
+> 完整排坑过程、镜像 SHA-256 与重刷指南请查看 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)** 与专题技术文档 **[docs/README.md](docs/README.md)**。
 
 | 阶段 | 状态 | 说明 |
 | --- | --- | --- |
 | 可行性调研 / 硬件逆向 | ✅ 完成 | 从厂商 DTB 与实机 `cmd-db` 提取完整板级参数 |
-| Bootloader 解锁 & 刷机点亮 | ✅ 完成 | Slot B 稳定运行 `Linux 7.2.10-thor #4` + Ubuntu 26.04 LTS（221 GB） |
-| UFS / USB RNDIS+ACM / SSH / ADB | ✅ 已验证 | Windows 免驱 RNDIS（`ssh root@169.254.42.1`）+ `COM7` 串口 + `adb 169.254.42.1:5555` |
-| 屏幕 / 触摸 / 桌面 / 软键盘 | ✅ 已验证 | `simpledrm` 亮屏 + XFCE4（2x 缩放 / 96 DPI / 无合成）+ STM FTM5 触摸 + `onboard`（顶栏 ⌨ 按钮一键开关） |
-| WiFi / 电池充电 / 开发工具 | ✅ 已验证 | QCA6490 `ath11k`（`wlp1s0` + `thor-wifi-ui`）、ADSP `battmgr`、`git`/`vim`/`python3`/`ping`/`ifconfig` |
-| Adreno 730 GPU + 120Hz 原生面板 | ⏸ 延后 | GPU（FD730 OpenGL 4.6 + GMU）与 DSI-1 120Hz 已通，待排查 `gpio106` 复位后三星 OLED 未发光 |
-| X 轴线性马达（AW8697） | ⏸ 延后 | 已实机验证 `i2c2` `0x5a` 芯片 ID 为 `0x97`（AW8697），暂未接入键盘震动 |
+| Bootloader 解锁 & 刷机点亮 | ✅ 完成 | Slot B 稳定运行 `Linux 7.2.10-thor` + Ubuntu 26.04 LTS（221 GB），已写入 `successful=1` 防回退保护 |
+| **Adreno 730 GPU + 原生三星 OLED** | ✅ **已完成** | `freedreno FD730` OpenGL 4.6 + Glamor 硬件加速 + 原生 1440×3200 三星 OLED（`vendor_boot-full-drm.img`，详见 [docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
+| **5G 蜂窝移动网络（手机流量）** | ✅ **已完成** | Snapdragon X65 基带 + IPA v5.1 + RmNet QMAPv5 + `rmtfs`/`tqftpserv`/`ModemManager`/`NetworkManager`，开机自动连接 5G NR SA（`n41` 100MHz）IPv4/IPv6 双栈，断 WiFi 延迟 34.9 ms、室内 103.4 Mbps 零丢包，附桌面 `5G 移动数据` 管理工具（详见 [docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)） |
+| **USB OTG 双角色（Host / Device）** | ✅ **已完成** | `dr_mode = "otg"` + `pmic-glink` UCSI 自动角色切换，全内建 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口/USB 网卡驱动，切回电脑自动恢复 `usb0`（详见 [docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
+| UFS / USB RNDIS+ACM / SSH / ADB | ✅ 已验证 | Windows 免驱 RNDIS（`ssh root@169.254.42.1`）+ 串口 + `adb 169.254.42.1:5555` + RustDesk 1.5.3 |
+| 触摸 / 桌面 / 软键盘 / WiFi / 电池充电 | ✅ 已验证 | XFCE4 + STM FTM5 触摸 + `onboard`（顶栏 ⌨ 一键开关）+ QCA6490 `ath11k`（`wlp1s0` + `thor-wifi-ui`）+ ADSP `battmgr` |
+| 扬声器 / 通话音频（AudioReach） | ⏸ 待接入 | CS35L41 + WCD938x 驱动已内建，待补 `thor` 专属 AudioReach 拓扑（tplg）与 ACDB |
+| X 轴线性马达（AW8697） | ⏸ 待接入 | 已实机验证 `i2c2` `0x5a` 芯片 ID 为 `0x97`（AW8697），暂未接入键盘震动 |
+| 相机（IMX989）/ 屏下指纹 / NFC | ⏸ 待接入 | 主线尚缺 IMX989 传感器驱动；超声波指纹与 NQ NFC 无主线开源栈 |
 
 **快捷重刷（Windows PowerShell，严格锁定 Slot B）**：
 
 ```powershell
-# 仅重刷内核与 DTB（保留全部 Ubuntu 数据）
+# 仅重刷内核与 DTB（保留全部 Ubuntu 数据，默认原生 GPU+OLED）
 .\scripts\flash-thor.ps1
+
+# 如需临时回退 simpledrm 软渲染
+.\scripts\flash-thor.ps1 -Display SimpleDRM
 
 # 彻底重装（连 userdata 初始 rootfs 一起重置，需手动二次确认）
 .\scripts\flash-thor.ps1 -Mode Full
@@ -418,9 +429,9 @@ wsl -d Ubuntu-24.04 -u root bash /mnt/d/xiaomi_install_ubuntu_copy/scripts/build
 > ⚠️ **安全警告**：切勿刷写 `boot_a` / `vendor_boot_a` 或执行 `fastboot set_active a`，启动 Slot A 的 HyperOS 会自动格式化 `userdata` 并清空 Ubuntu！
 
 **当前已知限制**：
-- 当前日常桌面使用 `simpledrm`（软渲染，已关闭 `xfwm4` 合成器降低卡顿）；原生 Adreno 730 + 120Hz OLED 留待后续排查 `vendor_boot-full-drm.img`
-- 音频拓扑（AudioReach）、蜂窝基带（5G/通话）、相机（IMX989）、屏下指纹与 NFC 尚未接入
-- 历史 `output/boot.img` 与 `output/vendor_boot.img` 为早期 macOS 首版，**日常刷机请使用 `output/boot-full.img` 与 `output/vendor_boot-full-simpledrm.img`**
+- 蜂窝**5G 移动数据流量**已完整可用，但语音通话出声与外放依赖尚未适配的 `thor` 专属 AudioReach 音频拓扑（tplg）
+- 相机（IMX989）、线性马达（AW8697）、蓝牙音频、屏下指纹与 NFC 尚未接入
+- 历史 `output/boot.img` 与 `output/vendor_boot.img` 为早期首版，**日常刷机请使用 `output/boot-full.img` 与 `output/vendor_boot-full-drm.img`**（`output/vendor_boot-full-simpledrm.img` 仅作应急备用）
 
 ## 13. 硬件点亮路线图：刷入后什么能用？
 
@@ -431,13 +442,13 @@ Vulkan）、WiFi、双扬声器、SLPI 传感器、双后摄，全部在 diting 
 
 ### 分阶段预期
 
-| 阶段 | 功能 | 依据 |
+| 阶段 | 功能 | 当前进度与依据 |
 | --- | --- | --- |
-| **P0：首次开机即有** | 屏幕（simplefb → 面板 60/120Hz）、USB NCM 网络 + ACM 串口、UFS 根文件系统、触摸（FTM5）、按键、RTC、充电状态（pmic-glink） | 全部内建 + 已验证接线 |
-| **P1：固件提取后（首启自动）** | GPU 加速（Adreno 730 + freedreno/mesa）、调制解调器加载、ADSP/CDSP/SLPI 启动 | `a730_zap`/`modem`/`adsp` 等 mdt+bNN 就在 modem_ FAT 分区，thor-firmware-setup 直接复制 |
-| **P2：数天～数周** | WiFi（ath11k + QCA6490）、蓝牙（hpnv21）、移动数据（IPA v5.1 + rmtfs）、短信、电话注册 | diting 全链路已通；差异只在固件来源与校准变体 |
-| **P3：音频周级** | 扬声器/麦克风/听筒、通话出声、AudioReach 拓扑 | CS35L41+WCD938x 驱动层零风险；缺 thor 专属拓扑（tplg）与 ACDB 查询 |
-| **P4：月级** | 相机（见下节）、视频编解码（iris）、传感器（SLPI/libssc）、USB3/DP-alt 模式、NFC | 单项均为社区已知问题 |
+| **P0：基础点亮** | 原生 OLED 亮屏、USB RNDIS+ACM + OTG 双角色、UFS 根文件系统、触摸（FTM5）、按键、RTC、充电状态（pmic-glink） | ✅ **全部已完成** |
+| **P1：GPU 与协处理器** | Adreno 730 GPU 硬件加速（freedreno/OpenGL 4.6/Glamor）、MPSS/ADSP/CDSP 启动 | ✅ **全部已完成**（[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
+| **P2：无线与 5G 流量** | WiFi（ath11k + QCA6490）、**5G NR SA 移动数据（IPA v5.1 + QMAPv5 + rmtfs + ModemManager）**、蓝牙（hpnv21）、短信 | ✅ **WiFi 与 5G 移动数据已完成**（[docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)）；蓝牙固件与短信应用待收尾 |
+| **P3：音频** | 扬声器/麦克风/听筒、通话出声、AudioReach 拓扑 | ⏸ 待接入（CS35L41+WCD938x 驱动已内建；缺 thor 专属拓扑 tplg 与 ACDB） |
+| **P4：进阶外设** | 相机（IMX989）、视频编解码（iris）、传感器（SLPI/libssc）、NFC | ⏸ 待接入（单项均为社区已知工程） |
 
 ### 📷 IMX989 主摄：现在不能拍，路径已经明确
 
@@ -466,17 +477,15 @@ C-PHY CAMSS 补丁（含每 trio 速率设置）。thor 要做的是"照抄方�
 只读设备映射（lpmeta + dmsetup + fsck.erofs）直接从 Linux 读 super 里的 vendor。
 不存在"刷机后相机永远没戏"的问题。
 
-### 📞 电话 / 短信 / 移动数据
+### 📞 电话 / 短信 / 5G 移动数据（5G 流量已点亮 ✅）
 
-调制解调器子系统（X70 级基带 + IPA v5.1 + rmtfs + qrtr）是**复用度最高的部分**
-——thor 与 diting 用同一套。diting 的成绩单：5G NR 注册、收发短信、双向语音通话
-（含出声）、~330 Mbit/s 数据，全部走主线栈（ModemManager + MBIM + IPA/qrtr）。
-thor 需要：modem/adsp 固件（首启提取已覆盖）、rmtfs 内存保留（DTS 已有）、
-ModemManager（apt 即有）、diting 的 modem-setup/voice-call 脚本移植（品牌字符串
-级差异）。**中国 5G 频段在 diting 上验证过。**
+调制解调器子系统（Snapdragon X65 基带 + IPA v5.1 + RmNet QMAPv5 + `rmtfs` + `tqftpserv` + `ModemManager`）的 **5G 移动数据链路现已完整打通**（详见 [docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)）：
+- 开机零人工干预自动绑定 `3f40000.ipa` 并由 `rmtfs -r -P -s` 拉起 MPSS 基带；
+- 实机已自动激活运营商 MBN 并注册 **5G NR SA（`nr5g-41` 100MHz）**，获得 IPv4/IPv6 双栈地址与 DNS；
+- 断 WiFi 纯 5G 默认路由 `ping` 延迟 `34.9 ms`，室内 8 线程实测 `103.4 Mbps`（QMAPv5 硬件聚合，0 丢包/0 重传）；
+- 桌面提供 **`5G 移动数据`** 触屏工具（支持开关流量、切换 5G/4G、一键换卡切四大运营商 APN）。
 
-通话出声依赖 P3 音频拓扑（AudioReach tplg + ACDB）；合理顺序是 P2 先保证
-数据/短信，P3 补通话音频。
+语音通话出声仍依赖 P3 音频拓扑（AudioReach tplg + ACDB），后续补齐音频拓扑后即可打通语音通话。
 
 ### 📶 WiFi / 蓝牙
 

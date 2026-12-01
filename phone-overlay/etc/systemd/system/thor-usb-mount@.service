@@ -1,0 +1,10 @@
+[Unit]
+Description=Auto-mount USB storage %i
+BindsTo=dev-%i.device
+After=dev-%i.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/thor-usb-mount add %i
+ExecStop=/usr/local/sbin/thor-usb-mount remove %i

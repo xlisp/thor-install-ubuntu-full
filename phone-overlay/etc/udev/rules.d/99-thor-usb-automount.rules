@@ -1,0 +1,3 @@
+# Auto-mount USB storage devices to /media/ubuntu/<label> via systemd
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="thor-usb-mount@%k.service"
+ACTION=="remove", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", RUN+="/usr/local/sbin/thor-usb-mount remove %k"

@@ -1,0 +1,3 @@
+# Re-configure USB gadget networking (usb0) and UDC after OTG Host -> Device role switches
+ACTION=="add", SUBSYSTEM=="udc", KERNEL=="a600000.usb", RUN+="/usr/local/sbin/thor-usb-gadget start"
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="usb0", RUN+="/usr/local/sbin/thor-usb-gadget configure"

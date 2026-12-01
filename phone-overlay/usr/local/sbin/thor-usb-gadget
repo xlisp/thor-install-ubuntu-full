@@ -8,7 +8,12 @@ start() {
 	udc=""
 	for u in /sys/class/udc/*; do [ -e "$u" ] && { udc="${u##*/}"; break; }; done
 	[ -n "$udc" ] || { echo "no UDC" >&2; return 1; }
-	[ -d "$G" ] && { configure; return 0; }
+	if [ -d "$G" ]; then
+		cur_udc="$(cat "$G/UDC" 2>/dev/null || true)"
+		[ -n "$cur_udc" ] || echo "$udc" > "$G/UDC" 2>/dev/null || true
+		configure
+		return 0
+	fi
 
 	mkdir -p "$G"
 	echo 0x1d6b > "$G/idVendor"
@@ -61,6 +66,7 @@ stop() {
 
 case "${1:-}" in
 start) start ;;
+configure) configure ;;
 stop) stop ;;
-*) echo "usage: $0 start|stop" >&2; exit 2 ;;
+*) echo "usage: $0 start|configure|stop" >&2; exit 2 ;;
 esac

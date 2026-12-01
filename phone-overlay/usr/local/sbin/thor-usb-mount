@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+
+ACTION="${1:-}"
+DEVNAME="${2:-}"
+DEV="/dev/$DEVNAME"
+STATE_DIR="/run/thor-usb-mount"
+MOUNT_BASE="/media/ubuntu"
+
+[ -n "$DEVNAME" ] || exit 0
+mkdir -p "$STATE_DIR"
+
+do_add() {
+	[ -b "$DEV" ] || exit 0
+	# Safety check: only ever touch USB block devices, never internal UFS storage
+	syspath="$(readlink -f "/sys/class/block/$DEVNAME" 2>/dev/null || true)"
+	case "$syspath" in
+		*/usb*) ;;
+		*) exit 0 ;;
+	esac
+
+	fstype="$(blkid -o value -s TYPE "$DEV" 2>/dev/null || true)"
+	[ -n "$fstype" ] || exit 0
+
+	label="$(blkid -o value -s LABEL "$DEV" 2>/dev/null || true)"
+	# Sanitize label for directory name
+	clean_label="$(printf '%s' "$label" | tr '/\000' '__' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+	[ -n "$clean_label" ] || clean_label="$DEVNAME"
+
+	mkdir -p "$MOUNT_BASE"
+	chown 1000:1000 "$MOUNT_BASE" 2>/dev/null || true
+
+	mnt="$MOUNT_BASE/$clean_label"
+	if mountpoint -q "$mnt" 2>/dev/null; then
+		mnt="$MOUNT_BASE/${clean_label}-${DEVNAME}"
+	fi
+	mkdir -p "$mnt"
+
+	case "$fstype" in
+		vfat)
+			mount -t vfat -o uid=1000,gid=1000,utf8,fmask=0022,dmask=0022,flush "$DEV" "$mnt"
+			;;
+		exfat)
+			mount -t exfat -o uid=1000,gid=1000,iocharset=utf8,fmask=0022,dmask=0022 "$DEV" "$mnt"
+			;;
+		ntfs|ntfs3)
+			mount -t ntfs3 -o uid=1000,gid=1000,iocharset=utf8,fmask=0022,dmask=0022 "$DEV" "$mnt"
+			;;
+		*)
+			mount "$DEV" "$mnt"
+			;;
+	esac
+
+	printf '%s\n' "$mnt" > "$STATE_DIR/$DEVNAME"
+	logger -t thor-usb-mount "Mounted $DEV ($fstype) at $mnt"
+}
+
+do_remove() {
+	state="$STATE_DIR/$DEVNAME"
+	if [ -f "$state" ]; then
+		mnt="$(cat "$state" 2>/dev/null || true)"
+		rm -f "$state"
+		if [ -n "$mnt" ]; then
+			umount -l "$mnt" 2>/dev/null || true
+			rmdir "$mnt" 2>/dev/null || true
+			logger -t thor-usb-mount "Unmounted $DEV from $mnt"
+		fi
+	fi
+}
+
+case "$ACTION" in
+	add) do_add ;;
+	remove) do_remove ;;
+	*) exit 2 ;;
+esac

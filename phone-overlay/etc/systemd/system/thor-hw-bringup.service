@@ -1,7 +1,7 @@
 [Unit]
-Description=Thor hardware bring-up (ADSP battery/charging + ath11k WiFi after rootfs mount)
+Description=Thor hardware bring-up (ADSP, CDSP, ath11k WiFi, and IPA 5G modem data plane)
 After=local-fs.target
-Before=NetworkManager.service
+Before=rmtfs.service NetworkManager.service
 
 [Service]
 Type=oneshot

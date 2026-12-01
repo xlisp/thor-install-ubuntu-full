@@ -1,6 +1,6 @@
 #!/bin/sh
-# Start Qualcomm DSPs (ADSP for battery/charging/audio, CDSP) and bind ath11k WiFi
-# after rootfs (/lib/firmware) is mounted.
+# Start Qualcomm DSPs (ADSP for battery/charging/audio, CDSP), bind ath11k WiFi,
+# and bind Qualcomm IPA (5G modem data plane) after rootfs (/lib/firmware) is mounted.
 for p in /sys/class/remoteproc/remoteproc*; do
     [ -e "$p/name" ] || continue
     name="$(cat "$p/name" 2>/dev/null)"
@@ -14,4 +14,8 @@ done
 
 if [ -e /sys/bus/pci/devices/0000:01:00.0 ] && [ ! -e /sys/bus/pci/devices/0000:01:00.0/driver ]; then
     echo 0000:01:00.0 > /sys/bus/pci/drivers/ath11k_pci/bind 2>/dev/null || true
+fi
+
+if [ -e /sys/bus/platform/devices/3f40000.ipa ] && [ ! -e /sys/bus/platform/devices/3f40000.ipa/driver ]; then
+    echo 3f40000.ipa > /sys/bus/platform/drivers/ipa/bind 2>/dev/null || true
 fi

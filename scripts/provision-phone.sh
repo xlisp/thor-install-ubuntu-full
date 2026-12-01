@@ -40,18 +40,19 @@ apt-get install -y --no-install-recommends \
     iputils-ping net-tools dnsutils curl wget \
     git vim htop lsof tmux tree file unzip zip usbutils pciutils \
     python3 python3-pip python3-venv python3-dev \
-    mesa-utils mesa-vulkan-drivers erofs-utils
+    mesa-utils mesa-vulkan-drivers erofs-utils \
+    rmtfs tqftpserv qrtr-tools modemmanager libqmi-utils mobile-broadband-provider-info
 
 echo "=== 3. Deploy phone-overlay files ==="
 cp -a "$OVERLAY/." /
 
 chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup /usr/local/sbin/thor-usb-mount
-chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-start-onboard /usr/local/bin/thor-toggle-kb
+chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-5g-ui /usr/local/bin/thor-start-onboard /usr/local/bin/thor-toggle-kb
 chmod 755 /home/ubuntu/Desktop/*.desktop
 mkdir -p /media/ubuntu
 chown -R ubuntu:ubuntu /home/ubuntu/.config /home/ubuntu/Desktop /media/ubuntu
 
-echo "=== 4. Create *.mdt -> *.mbn firmware symlinks (for qcom_q6v5_pas / ath11k) ==="
+echo "=== 4. Create *.mdt -> *.mbn firmware symlinks and extract modem_pr / *.jsn ==="
 FW_DIR="/lib/firmware/qcom/sm8475/xiaomi/thor"
 if [ -d "$FW_DIR" ]; then
     for mdt in "$FW_DIR"/*.mdt; do
@@ -59,6 +60,15 @@ if [ -d "$FW_DIR" ]; then
         mbn="${mdt%.mdt}.mbn"
         [ -e "$mbn" ] || ln -s "$(basename "$mdt")" "$mbn"
     done
+    if [ ! -d "$FW_DIR/modem_pr" ] && [ -e /dev/disk/by-partlabel/modem_b ]; then
+        mkdir -p /tmp/mnt_modem_prov
+        if mount -o ro /dev/disk/by-partlabel/modem_b /tmp/mnt_modem_prov 2>/dev/null; then
+            [ -d /tmp/mnt_modem_prov/image/modem_pr ] && cp -a /tmp/mnt_modem_prov/image/modem_pr "$FW_DIR/"
+            cp -a /tmp/mnt_modem_prov/image/*.jsn "$FW_DIR/" 2>/dev/null || true
+            umount /tmp/mnt_modem_prov
+        fi
+        rmdir /tmp/mnt_modem_prov 2>/dev/null || true
+    fi
 fi
 
 echo "=== 5. Enable systemd services ==="
@@ -66,6 +76,9 @@ systemctl daemon-reload
 udevadm control --reload-rules 2>/dev/null || true
 systemctl enable thor-usb-gadget.service 2>/dev/null || true
 systemctl enable thor-hw-bringup.service
+systemctl enable tqftpserv.service
+systemctl enable rmtfs.service
+systemctl enable ModemManager.service
 systemctl enable thor-adbd.service
 systemctl enable NetworkManager
 systemctl enable lightdm
@@ -75,6 +88,9 @@ echo "=== 6. Restart core services ==="
 systemctl restart polkit 2>/dev/null || true
 systemctl restart NetworkManager 2>/dev/null || true
 /usr/local/sbin/thor-hw-bringup || true
+systemctl restart tqftpserv.service 2>/dev/null || true
+systemctl restart rmtfs.service 2>/dev/null || true
+systemctl restart ModemManager.service 2>/dev/null || true
 systemctl restart thor-adbd.service || true
 systemctl restart lightdm
 

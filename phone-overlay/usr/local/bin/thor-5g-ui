@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+import re
+import subprocess
+import threading
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+CON_NAME = "5G-Cellular"
+APN_PRESETS = [
+    ("cbnet", "中国广电 (cbnet)"),
+    ("cmnet", "中国移动 (cmnet)"),
+    ("3gnet", "中国联通 (3gnet)"),
+    ("ctnet", "中国电信 (ctnet)"),
+]
+
+
+def run_cmd(args):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=15)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+class CellularApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="5G 移动数据")
+        self.set_default_size(640, 720)
+        self.set_border_width(14)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(vbox)
+
+        self.info_lbl = Gtk.Label(label="正在读取基带状态...")
+        self.info_lbl.set_xalign(0)
+        self.info_lbl.set_line_wrap(True)
+        vbox.pack_start(self.info_lbl, False, False, 0)
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.conn_btn = Gtk.Button(label="开启 5G 流量")
+        self.conn_btn.get_style_context().add_class("suggested-action")
+        self.conn_btn.connect("clicked", lambda *_: self.toggle_data(True))
+        row1.pack_start(self.conn_btn, True, True, 0)
+
+        self.disc_btn = Gtk.Button(label="关闭 5G 流量")
+        self.disc_btn.connect("clicked", lambda *_: self.toggle_data(False))
+        row1.pack_start(self.disc_btn, True, True, 0)
+        vbox.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_5g_pref = Gtk.Button(label="4G/5G（优先5G）")
+        btn_5g_pref.connect("clicked", lambda *_: self.set_mode("4g|5g", "5g"))
+        row2.pack_start(btn_5g_pref, True, True, 0)
+
+        btn_5g_only = Gtk.Button(label="仅 5G SA")
+        btn_5g_only.connect("clicked", lambda *_: self.set_mode("5g", None))
+        row2.pack_start(btn_5g_only, True, True, 0)
+
+        btn_refresh = Gtk.Button(label="刷新")
+        btn_refresh.connect("clicked", lambda *_: self.refresh())
+        row2.pack_end(btn_refresh, False, False, 0)
+        vbox.pack_start(row2, False, False, 0)
+
+        apn_lbl = Gtk.Label(label="运营商 APN（换卡时点选或手填）：")
+        apn_lbl.set_xalign(0)
+        vbox.pack_start(apn_lbl, False, False, 0)
+
+        apn_grid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for apn, title in APN_PRESETS:
+            b = Gtk.Button(label=title)
+            b.connect("clicked", lambda _w, a=apn: self.apn_entry.set_text(a))
+            apn_grid.pack_start(b, True, True, 0)
+        vbox.pack_start(apn_grid, False, False, 0)
+
+        self.apn_entry = Gtk.Entry()
+        self.apn_entry.set_placeholder_text("APN，例如 cbnet / cmnet / 3gnet / ctnet")
+        vbox.pack_start(self.apn_entry, False, False, 0)
+
+        row3 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        kb_btn = Gtk.Button(label="弹出键盘")
+        kb_btn.connect("clicked", lambda *_: subprocess.Popen(["/usr/local/bin/thor-toggle-kb", "--show"]))
+        row3.pack_start(kb_btn, False, False, 0)
+
+        apply_btn = Gtk.Button(label="保存 APN 并重连")
+        apply_btn.connect("clicked", self.on_apply_apn)
+        row3.pack_end(apply_btn, True, True, 0)
+        vbox.pack_start(row3, False, False, 0)
+
+        self.msg_lbl = Gtk.Label(label="")
+        self.msg_lbl.set_xalign(0)
+        self.msg_lbl.set_line_wrap(True)
+        vbox.pack_end(self.msg_lbl, False, False, 0)
+
+        self.refresh()
+
+    def _get_modem_id(self):
+        rc, out, _ = run_cmd(["mmcli", "-L"])
+        m = re.search(r"/Modem/(\d+)", out)
+        return m.group(1) if rc == 0 and m else None
+
+    def refresh(self):
+        self.msg_lbl.set_text("正在刷新状态...")
+
+        def worker():
+            mid = self._get_modem_id()
+            if mid is None:
+                GLib.idle_add(self.info_lbl.set_text, "未检测到蜂窝基带（请检查 rmtfs / ModemManager）")
+                GLib.idle_add(self.msg_lbl.set_text, "")
+                return
+
+            _, mout, _ = run_cmd(["mmcli", "-m", mid])
+            def grab(key):
+                m = re.search(rf"{re.escape(key)}:\s*(.+)", mout)
+                return m.group(1).strip() if m else "未知"
+
+            op = grab("operator name")
+            opid = grab("operator id")
+            state = grab("state")
+            tech = grab("access tech")
+            sig = grab("signal quality")
+            mode = "未知"
+            mm = re.search(r"Modes\s*\|.*?current:\s*(.+)", mout, re.S)
+            if mm:
+                mode = mm.group(1).splitlines()[0].strip()
+
+            _, ip4, _ = run_cmd(["sh", "-c", "ip -4 -o addr show qmapmux0.0 2>/dev/null | awk '{print $4}'"])
+            _, ip6, _ = run_cmd(["sh", "-c", "ip -6 -o addr show qmapmux0.0 scope global 2>/dev/null | awk '{print $4}'"])
+            _, cur_apn, _ = run_cmd(["nmcli", "-g", "gsm.apn", "con", "show", CON_NAME])
+
+            text = (
+                f"运营商：{op} ({opid})\n"
+                f"网络制式：{tech}    信号：{sig}\n"
+                f"连接状态：{state}\n"
+                f"网络模式：{mode}\n"
+                f"当前 APN：{cur_apn or '未配置'}\n"
+                f"IPv4：{ip4 or '未分配'}\n"
+                f"IPv6：{ip6 or '未分配'}"
+            )
+            GLib.idle_add(self.info_lbl.set_text, text)
+            if cur_apn and not self.apn_entry.get_text().strip():
+                GLib.idle_add(self.apn_entry.set_text, cur_apn)
+            GLib.idle_add(self.msg_lbl.set_text, "状态已更新")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_data(self, enable):
+        self.msg_lbl.set_text("正在开启 5G 流量..." if enable else "正在关闭 5G 流量...")
+
+        def worker():
+            if enable:
+                rc, out, err = run_cmd(["nmcli", "con", "up", CON_NAME])
+            else:
+                rc, out, err = run_cmd(["nmcli", "con", "down", CON_NAME])
+            GLib.idle_add(self.msg_lbl.set_text, (out or err or ("操作成功" if rc == 0 else "操作失败"))[:140])
+            GLib.idle_add(self.refresh)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def set_mode(self, allowed, preferred):
+        self.msg_lbl.set_text(f"正在切换模式 ({allowed})...")
+
+        def worker():
+            mid = self._get_modem_id()
+            if mid is None:
+                GLib.idle_add(self.msg_lbl.set_text, "未检测到基带")
+                return
+            cmd = ["mmcli", "-m", mid, f"--set-allowed-modes={allowed}"]
+            if preferred:
+                cmd.append(f"--set-preferred-mode={preferred}")
+            rc, out, err = run_cmd(cmd)
+            GLib.idle_add(self.msg_lbl.set_text, (out or err or ("切换成功" if rc == 0 else "切换失败"))[:140])
+            GLib.idle_add(self.refresh)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_apply_apn(self, *_):
+        apn = self.apn_entry.get_text().strip()
+        if not apn:
+            self.msg_lbl.set_text("请先输入或点选一个 APN")
+            return
+        self.msg_lbl.set_text(f"正在应用 APN={apn} 并重连...")
+
+        def worker():
+            rc, _, _ = run_cmd(["nmcli", "con", "show", CON_NAME])
+            if rc != 0:
+                run_cmd(["nmcli", "con", "add", "type", "gsm", "ifname", "*", "con-name", CON_NAME,
+                         "apn", apn, "connection.autoconnect", "yes"])
+            else:
+                run_cmd(["nmcli", "con", "mod", CON_NAME, "gsm.apn", apn, "connection.autoconnect", "yes"])
+            run_cmd(["nmcli", "con", "down", CON_NAME])
+            rc, out, err = run_cmd(["nmcli", "con", "up", CON_NAME])
+            GLib.idle_add(self.msg_lbl.set_text, (out or err or ("连接成功" if rc == 0 else "连接失败"))[:140])
+            GLib.idle_add(self.refresh)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    win = CellularApp()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

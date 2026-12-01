@@ -16,8 +16,10 @@ fi
 
 echo "=== 1. Ensure ubuntu user exists (password: ubuntu) ==="
 if ! id ubuntu >/dev/null 2>&1; then
-    useradd -m -s /bin/bash -G sudo,adm,netdev,plugdev,video,input,audio ubuntu
+    useradd -m -s /bin/bash -G sudo,adm,netdev,dialout,plugdev,video,input,audio ubuntu
     echo "ubuntu:ubuntu" | chpasswd
+else
+    usermod -aG dialout,plugdev ubuntu
 fi
 echo "root:thor" | chpasswd
 
@@ -43,10 +45,11 @@ apt-get install -y --no-install-recommends \
 echo "=== 3. Deploy phone-overlay files ==="
 cp -a "$OVERLAY/." /
 
-chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup
+chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup /usr/local/sbin/thor-usb-mount
 chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-start-onboard /usr/local/bin/thor-toggle-kb
 chmod 755 /home/ubuntu/Desktop/*.desktop
-chown -R ubuntu:ubuntu /home/ubuntu/.config /home/ubuntu/Desktop
+mkdir -p /media/ubuntu
+chown -R ubuntu:ubuntu /home/ubuntu/.config /home/ubuntu/Desktop /media/ubuntu
 
 echo "=== 4. Create *.mdt -> *.mbn firmware symlinks (for qcom_q6v5_pas / ath11k) ==="
 FW_DIR="/lib/firmware/qcom/sm8475/xiaomi/thor"
@@ -60,6 +63,7 @@ fi
 
 echo "=== 5. Enable systemd services ==="
 systemctl daemon-reload
+udevadm control --reload-rules 2>/dev/null || true
 systemctl enable thor-usb-gadget.service 2>/dev/null || true
 systemctl enable thor-hw-bringup.service
 systemctl enable thor-adbd.service

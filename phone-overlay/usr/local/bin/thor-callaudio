@@ -1,0 +1,66 @@
+#!/usr/bin/python3 -I
+"""Call audio routing helper for Xiaomi 12S Ultra (thor): CLI & org.mobian_project.CallAudio."""
+import math
+import subprocess
+import sys
+
+CARD = "XIAOMITHOR"
+EARPIECE = [("B Digital PCM Volume", "0"), ("T Analog PCM Volume", "0"),
+            ("B Analog PCM Volume", "0"), ("T Digital PCM Volume", "769"),
+            ("Top MUX", "Earpiece")]
+SPEAKER_CALL = [("Top MUX", "Speaker"), ("T Digital PCM Volume", "817"),
+                ("B Digital PCM Volume", "817"), ("T Analog PCM Volume", "17"),
+                ("B Analog PCM Volume", "17")]
+MIC_MUTE = [("TX_DEC0 Volume", "0"), ("TX_DEC1 Volume", "0")]
+MIC_ON = [("TX_DEC0 Volume", "84"), ("TX_DEC1 Volume", "84")]
+
+
+def media_levels():
+    try:
+        d, a = open("/run/thor/amp-media").read().split()[:2]
+        return d, a
+    except (OSError, ValueError):
+        return "769", "0"
+
+
+def speaker_media():
+    d, a = media_levels()
+    return [("Top MUX", "Speaker"), ("T Analog PCM Volume", a), ("B Analog PCM Volume", a),
+            ("T Digital PCM Volume", d), ("B Digital PCM Volume", d)]
+
+
+def apply(settings):
+    ok = True
+    for name, value in settings:
+        r = subprocess.run(["amixer", "-q", "-c", CARD, "cset", f"name={name}", value],
+                           capture_output=True, text=True)
+        if r.returncode:
+            print(f"amixer {name} = {value}: {r.stderr.strip()}", file=sys.stderr)
+            ok = False
+    return ok
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2:
+        cmd = sys.argv[1]
+        if cmd == "earpiece":
+            sys.exit(0 if apply(EARPIECE) else 1)
+        elif cmd == "speaker":
+            sys.exit(0 if apply(SPEAKER_CALL) else 1)
+        elif cmd == "media":
+            sys.exit(0 if apply(speaker_media() + MIC_ON) else 1)
+        elif cmd == "mute":
+            sys.exit(0 if apply(MIC_MUTE) else 1)
+        elif cmd == "unmute":
+            sys.exit(0 if apply(MIC_ON) else 1)
+        elif cmd == "vol" and len(sys.argv) >= 3:
+            pct = max(0, min(100, int(sys.argv[2])))
+            is_spk = len(sys.argv) >= 4 and sys.argv[3] == "speaker"
+            top = 865
+            level = 0 if pct <= 1 else max(1, top + round(8 * max(-45.0, 60 * math.log10(pct / 100.0))))
+            ctls = [("T Digital PCM Volume", str(level))]
+            if is_spk:
+                ctls.append(("B Digital PCM Volume", str(level)))
+            sys.exit(0 if apply(ctls) else 1)
+    print("Usage: thor-callaudio <earpiece|speaker|media|mute|unmute|vol PCT [speaker]>")
+    sys.exit(2)

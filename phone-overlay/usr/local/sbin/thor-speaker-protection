@@ -1,0 +1,52 @@
+#!/bin/sh
+# Xiaomi 12S Ultra (thor): load CS35L41 speaker protection firmware (CSPL)
+# with this unit's factory resistance calibration from persist/audio/crus_calr.bin.
+set -eu
+CAL=/usr/share/qcom/sm8475/Xiaomi/thor/audio/crus_calr.bin
+CARD=XIAOMITHOR
+LEVELS=/run/thor/amp-media
+
+be32() {
+	printf '%d,%d,%d,%d' $(( ($1 >> 24) & 255 )) $(( ($1 >> 16) & 255 )) \
+		$(( ($1 >> 8) & 255 )) $(( $1 & 255 ))
+}
+set_ctl() { amixer -q -c "$CARD" cset "name=$1" "$2"; }
+
+media_levels() {
+	mkdir -p "${LEVELS%/*}"
+	echo "$1 $2" > "$LEVELS"
+	if [ "$(amixer -c "$CARD" cget "name=Top MUX" 2>/dev/null | sed -n 's/  : values=//p')" = 0 ]; then
+		for amp in T B; do
+			set_ctl "$amp Digital PCM Volume" "$1"
+			set_ctl "$amp Analog PCM Volume" "$2"
+		done
+	fi
+}
+no_protection() {
+	media_levels 769 0
+	set_ctl "T PCM Source" ASP
+	set_ctl "B PCM Source" ASP
+	echo "$1: protection firmware not used"
+	exit 0
+}
+
+i=0
+until amixer -c "$CARD" cget "name=T PCM Source" >/dev/null 2>&1; do
+	i=$((i + 1)); [ $i -lt 60 ] || { echo "no sound card $CARD"; exit 1; }; sleep 1
+done
+
+[ -r "$CAL" ] || no_protection "no speaker calibration ($CAL)"
+set -- $(od -An -tu4 -v "$CAL")
+[ $# -ge 2 ] && [ "$1" -gt 0 ] && [ "$2" -gt 0 ] || no_protection "invalid calibration $CAL"
+for amp in "T $1" "B $2"; do
+	set -- $amp
+	set_ctl "$1 DSP1 Firmware" Protection
+	set_ctl "$1 DSP1 Preload Switch" 1
+	set_ctl "$1 DSP1 Protection cd CAL_R" "$(be32 "$2")"
+	set_ctl "$1 DSP1 Protection cd CAL_STATUS" "$(be32 1)"
+	set_ctl "$1 DSP1 Protection cd CAL_CHECKSUM" "$(be32 $(($2 + 1)))"
+	set_ctl "$1 PCM Source" DSP
+	echo "$1: protection firmware with calibrated R $2 ($(awk "BEGIN{printf \"%.2f\", $2 * 5.857 / 8192}") ohm)"
+done
+media_levels 817 17
+echo "media level: digital 817 (0 dB), analog gain 17"

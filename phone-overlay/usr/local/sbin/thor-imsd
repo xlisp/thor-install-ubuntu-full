@@ -86,10 +86,13 @@ def parse_wds_spec(buf):
     return apn, 0, 0, IMSD_AF_IPV6, 0, 0
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
 def run_mmcli(args, timeout=25):
     try:
         r = subprocess.run(["mmcli"] + args, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
+        return r.returncode, ANSI_RE.sub("", r.stdout), ANSI_RE.sub("", r.stderr)
     except Exception as e:
         return 1, "", str(e)
 
@@ -101,9 +104,8 @@ def wait_for_modem(max_wait=30):
         m = re.search(r"/Modem/(\d+)", out)
         if rc == 0 and m:
             mid = m.group(1)
-            rc2, mout, _ = run_mmcli(["-m", mid], timeout=5)
-            # Wait until modem is enabled/registered/connected
-            st = re.search(r"state:\s*(\S+)", mout)
+            rc2, mout, _ = run_mmcli(["-K", "-m", mid], timeout=5)
+            st = re.search(r"modem\.generic\.state\s*:\s*(\S+)", mout)
             if rc2 == 0 and st and st.group(1) in ("registered", "connecting", "connected", "enabled"):
                 return mid
         time.sleep(1.0)

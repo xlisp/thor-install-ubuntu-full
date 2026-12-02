@@ -41,13 +41,26 @@ if [ ! -d "$SRC" ]; then
     tar -xzf "$REPO/linux-src.tar.gz" -C "$WORK"
 fi
 
-# Sync thor DTS, panel driver, DSI/PHY patches, and full config from repo
+# Sync thor DTS, panel driver, IMX989 driver, DSI/PHY/Audio/Camera patches, and full config from repo
 cp "$REPO/output/sm8475-xiaomi-thor.dts" "$SRC/arch/arm64/boot/dts/qcom/sm8475-xiaomi-thor.dts"
 cp "$REPO/output/panel-xiaomi-l1-38-0c-0a.c" "$SRC/drivers/gpu/drm/panel/panel-xiaomi-l1-38-0c-0a.c"
+cp "$REPO/output/imx989.c" "$SRC/drivers/media/i2c/imx989.c"
+if [ -f "$REPO/output/patches/imx989-kconfig-makefile.patch" ] && ! grep -q "config VIDEO_IMX989" "$SRC/drivers/media/i2c/Kconfig"; then
+    patch -d "$SRC" -p1 < "$REPO/output/patches/imx989-kconfig-makefile.patch"
+fi
 [ -f "$REPO/output/patches/dsi_host.c" ] && cp "$REPO/output/patches/dsi_host.c" "$SRC/drivers/gpu/drm/msm/dsi/dsi_host.c"
 [ -f "$REPO/output/patches/dsi_phy_7nm.c" ] && cp "$REPO/output/patches/dsi_phy_7nm.c" "$SRC/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c"
 if [ -f "$REPO/output/patches/sc8280xp-thor-dual-mic.patch" ] && ! grep -q '"xiaomi,thor"' "$SRC/sound/soc/qcom/sc8280xp.c"; then
     patch -d "$SRC" -p1 < "$REPO/output/patches/sc8280xp-thor-dual-mic.patch"
+fi
+if [ -f "$REPO/output/patches/camss-sm8450-cphy-3gsps.patch" ] && ! grep -q 'lane_regs_sm8450_cphy_6840' "$SRC/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c"; then
+    patch -d "$SRC" -p1 < "$REPO/output/patches/camss-sm8450-cphy-3gsps.patch"
+fi
+if [ -f "$REPO/output/patches/pm8008-noirq-and-dropout.patch" ] && ! grep -q 'if (!client->irq)' "$SRC/drivers/mfd/qcom-pm8008.c"; then
+    patch -d "$SRC" -p1 < "$REPO/output/patches/pm8008-noirq-and-dropout.patch"
+fi
+if [ -f "$REPO/output/patches/ak7375-add-ak7316.patch" ] && ! grep -q 'asahi-kasei,ak7316' "$SRC/drivers/media/i2c/ak7375.c"; then
+    patch -d "$SRC" -p1 < "$REPO/output/patches/ak7375-add-ak7316.patch"
 fi
 grep -q "sm8475-xiaomi-thor.dtb" "$SRC/arch/arm64/boot/dts/qcom/Makefile" || \
     echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-thor.dtb' >> "$SRC/arch/arm64/boot/dts/qcom/Makefile"

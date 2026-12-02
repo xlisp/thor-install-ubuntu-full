@@ -45,8 +45,6 @@ import libcamera as lc
 
 PHOTO_DIR = os.path.expanduser("~/Pictures/DCIM")
 VIDEO_DIR = os.path.expanduser("~/Videos/DCIM")
-os.makedirs(PHOTO_DIR, exist_ok=True)
-os.makedirs(VIDEO_DIR, exist_ok=True)
 
 INFINITY_LENS = 19.1
 MACRO_LENS = 46.0
@@ -426,8 +424,11 @@ class CameraEngine:
         self.frame_lock = threading.Lock()
         self.frame_cond = threading.Condition(self.frame_lock)
         self.latest_bgra = None
+        self.latest_bgra_seq = 0
         self.latest_meta = {}
         self.frame_seq = 0
+        self.keep_latest = False  # serve mode keeps every frame for MJPEG/CV
+        self._grab_pending = threading.Event()
         self.fps = 0.0
         self._fps_cnt = 0
         self._fps_t = time.monotonic()
@@ -626,9 +627,15 @@ class CameraEngine:
             "lens": round(float(md_lens if md_lens is not None else self.af.get_lens()), 2),
         }
 
-        frame_copy = bgra.copy()
+        # Only copy the (up to 50 MB) frame when someone actually needs it
+        frame_copy = None
+        if self.keep_latest or self._grab_pending.is_set():
+            frame_copy = bgra.copy()
+            self._grab_pending.clear()
         with self.frame_cond:
-            self.latest_bgra = frame_copy
+            if frame_copy is not None:
+                self.latest_bgra = frame_copy
+                self.latest_bgra_seq = self.frame_seq + 1
             self.latest_meta = meta
             self.frame_seq += 1
             self.frame_cond.notify_all()
@@ -657,10 +664,19 @@ class CameraEngine:
         self.wait_frames(3, timeout=2.0)
 
     def grab_rgb(self, max_w=0):
+        if not self.keep_latest:
+            # Request a fresh full frame copy from the camera thread
+            with self.frame_cond:
+                want = self.frame_seq + 1
+            self._grab_pending.set()
+            deadline = time.monotonic() + 5.0
+            with self.frame_cond:
+                while self.latest_bgra_seq < want and time.monotonic() < deadline and self.running:
+                    self.frame_cond.wait(timeout=0.2)
         with self.frame_lock:
             if self.latest_bgra is None:
                 return None, {}
-            bgra = self.latest_bgra.copy()
+            bgra = self.latest_bgra
             meta = dict(self.latest_meta)
         rgb = rotate_array(bgra[:, :, 2::-1], self.rotate)
         if max_w and rgb.shape[1] > max_w:
@@ -1029,6 +1045,7 @@ def cmd_video(args):
 def cmd_serve(args):
     w, h = args.size
     engine = CameraEngine(w, h, args.rotate)
+    engine.keep_latest = True
     engine.start()
     apply_cli_controls(engine, args)
     engine.wait_frames(8, timeout=10.0)

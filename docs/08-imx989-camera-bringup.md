@@ -59,10 +59,12 @@
   - [output/patches/0002-libcamera-software_isp-Add-focus-control.patch](../output/patches/0002-libcamera-software_isp-Add-focus-control.patch)
   - [output/patches/0003-ipa-libipa-Add-Sony-IMX989-sensor-helper-and-prop.patch](../output/patches/0003-ipa-libipa-Add-Sony-IMX989-sensor-helper-and-prop.patch)
   - [output/patches/0004-software_isp-Contrast-detection-autofocus.patch](../output/patches/0004-software_isp-Contrast-detection-autofocus.patch)
+  - [output/patches/0005-software_isp-AWB-highlight-clip-fix-and-manual-AE-AWB.patch](../output/patches/0005-software_isp-AWB-highlight-clip-fix-and-manual-AE-AWB.patch)（修复泛绿/高光发粉 + 手动曝光/增益/白平衡控制）
 - **手机端用户态配置与桌面应用**：
   - [phone-overlay/usr/share/libcamera/ipa/simple/imx989.yaml](../phone-overlay/usr/share/libcamera/ipa/simple/imx989.yaml)
   - [phone-overlay/etc/udev/rules.d/60-thor-camera.rules](../phone-overlay/etc/udev/rules.d/60-thor-camera.rules)
   - [phone-overlay/usr/local/bin/thor-camera-ui](../phone-overlay/usr/local/bin/thor-camera-ui) & [phone-overlay/home/ubuntu/Desktop/Camera.desktop](../phone-overlay/home/ubuntu/Desktop/Camera.desktop)
+  - [phone-overlay/usr/local/bin/thor-cam](../phone-overlay/usr/local/bin/thor-cam)（命令行 / HTTP 自动化拍摄工具，见第 5 节）
 
 ---
 
@@ -75,6 +77,94 @@
   - `IPASoft: Exposure 8-10024, gain 1-64`，自动启用 **Mesa 26.0.8 OpenGL ES 3.2（Adreno 730 EGL）** 去拜耳；
   - `1920×1440` 稳定 **30.00 fps**，`4096×3072`（12.6 MP）最高 **30.00 fps**；
   - 暴露完整 `AfMode`（`Manual / Auto / Continuous`）、`AfTrigger` 与 `LensPosition [0..100]` 控制；
-  - **5 色温分区色彩校正矩阵（CCM）**：基于 IMX989 标定参数在 `imx989.yaml` 中配置 `2300K / 2900K / 4000K / 5000K / 6500K` 五段 3×3 CCM（运行于 Adreno 730 GPU 着色器，无额外 CPU 开销），同时配合 `Contrast=1.14` / `Saturation=1.05` 消除无 CCM 时的画面泛绿与暗部发灰问题；
+  - **5 色温分区色彩校正矩阵（CCM）**：基于 IMX989 标定参数在 `imx989.yaml` 中配置 `2300K / 2900K / 4000K / 5000K / 6500K` 五段 3×3 CCM（运行于 Adreno 730 GPU 着色器，无额外 CPU 开销），同时配合 `Contrast=1.12` / `Saturation=1.05`（第二轮彻底修复泛绿见下文 patch 0005）；
   - **类 iPhone 点击对焦（Touch-to-Focus）**：`thor-camera-ui` 在点击取景框任意位置后，将屏幕坐标精确逆映射至原始传感器 ROI 区域，使用 `AfModeManual` + 管线元数据同步（等待 `LensPosition` 到位并稳定 1 帧曝光），执行「粗扫（EEPROM 标定无穷远~微距区间）→ 细扫 → 抛物线亚步长峰值拟合」锁定焦点，并在取景框绘制动画黄色对焦框 → 合焦转绿；
   - **MP4 视频录制（H.264 + PipeWire AAC 音频）**：`thor-camera-ui` 内置后台 `ffmpeg` 编码线程，将原始 `bgr0` 帧流式送入 `libx264`（NEON 加速旋转）并同步采集 PipeWire 默认麦克风（`48 kHz` 立体声 AAC），实测 `1440×1920 @ 30 fps` 零丢帧（`written=140, dropped=0`），支持录制期间实时点击切换焦点，视频保存至 `~/Videos/DCIM/VID_*.mp4`。
+- **色彩修复（第二轮，patch 0005）**：
+  - **根因**：原版 libcamera 软 ISP 的灰世界 AWB 把**过曝像素**也计入 R/G/B 均值，加上 GPU 着色器在应用 `CCM×AWB` 合成矩阵之前不做裁剪，导致：
+    1. 有大块白色/高光的场景 AWB 增益被拉偏（蓝增益顶到 4.0），整体泛绿；
+    2. 已饱和的高光被 CCM 负系数「掰」成粉/品红色（白桌面发粉）。
+  - **修复**：`swstats_cpu.cpp` 统计时剔除 ≥240/255 的饱和像素；`awb.cpp` 加入时域平滑（α=0.3）；着色器改为「黑电平扣除 → 白平衡增益 → **裁剪到 [0,1]** → CCM」；`imx989.yaml` 恢复为厂商标定的 5 段 CCM 原值（行和=1.0，不再人为压绿）。
+  - **实测**：修复后多张实拍 `G/R ≈ 1.00–1.02`、`G/B ≈ 1.01–1.04`，白墙/白色充电器呈中性白，木纹自然，高光不再发粉。
+- **照片分辨率**：相机 App 默认改为 **4096×3072 全幅 12.6 MP**（之前默认 1920×1440 预览档，所以照片只有几百 KB），JPEG `quality=97`、`4:4:4` 不降采样色度，实拍单张 **6–11 MB**。
+- **录像音量**：机身 DMIC 原始电平很低（人声峰值仅约 −23 dBFS），录像音轨默认加 `highpass 80 Hz → +24 dB → alimiter 0.95` 处理，人声响亮且不爆音（`thor-cam video --audio-gain N` 可调）。
+- **专业手动模式（M 手动）**：相机 App 顶部 `M 手动` 按钮展开快门（1/10000 s – 30 ms）与增益（1×–64×）对数滑块；`∞` 按钮一键锁无穷远（星空/远景）；`AF/MF` 切换手动对焦滑块。底层通过 patch 0005 新增的 `AeEnable / ExposureTime / AnalogueGain / ExposureValue / AwbEnable / ColourGains` libcamera 控件实现，任何 libcamera 程序（`cam`、`qcam`、Python）均可使用。
+
+---
+
+## 5. 命令行 / 自动化拍摄：`thor-cam`
+
+[thor-cam](../phone-overlay/usr/local/bin/thor-cam) 是一个不依赖图形界面的命令行 + HTTP 控制工具，供脚本、识别、自动化拍照、流星监测等外部程序调用。
+
+> [!IMPORTANT]
+> 相机同一时间只能被一个进程占用。运行 `thor-cam` 前请先关闭桌面「相机」App（否则报 `No IMX989 camera found`）。
+
+### 5.1 拍照 `thor-cam photo`
+
+```bash
+# 自动曝光 + 中心自动对焦，12.6MP，输出 JSON 元数据
+thor-cam photo -o ~/Pictures/DCIM/a.jpg --json
+
+# 点哪对哪：ROI 对焦在画面左上 (u,v 为旋转后画面的归一化坐标)
+thor-cam photo --roi 0.3,0.3 -o roi.jpg
+
+# 全手动：快门 20ms、增益 4x、手动白平衡 R/B、镜头位置 30
+thor-cam photo --exposure 20000 --gain 4 --wb-gains 1.6,2.2 --lens 30 -o manual.jpg
+
+# 星空/流星延时：无穷远、30ms、32x，每 2 秒一张共 600 张
+thor-cam photo --size 1920x1440 --focus infinity --exposure 30000 --gain 32 \
+               --count 600 --interval 2 -o ~/Pictures/DCIM/sky_{i}.jpg
+
+# 输出到 stdout 直接喂给其它程序
+thor-cam photo --size 1920x1440 -o - | python3 detect.py
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--size WxH` | 流分辨率：`4096x3072`（默认）/ `1920x1440` / `1920x1080` / `1280x720` |
+| `--focus auto\|manual\|infinity\|macro` | 对焦模式；`--lens 0..100` 直接指定镜头位置（无穷远≈19，10 cm 微距≈46） |
+| `--roi u,v` | 自动对焦区域中心 |
+| `--exposure µs` / `--gain x` | 任一出现即切换为手动曝光 |
+| `--ev -2..2` | 自动曝光补偿 |
+| `--wb-gains R,B` | 手动白平衡增益 |
+| `--count N --interval s` | 连拍 / 延时；`--refocus-each` 每张重新对焦 |
+| `--quality` / `--json` / `--rotate` | JPEG 质量、JSON 输出、旋转（默认 90° 竖拍） |
+
+### 5.2 录像 `thor-cam video`
+
+```bash
+thor-cam video -d 30 -o clip.mp4                       # 30 秒 1080p + 增强麦克风
+thor-cam video -d 0 --segment 300 --no-audio \
+    --focus infinity --exposure 30000 --gain 48 \
+    -o ~/Videos/DCIM/meteor.mp4                         # 流星整夜录制，每 5 分钟切一段，Ctrl-C/SIGTERM 结束
+```
+
+### 5.3 HTTP 控制服务 `thor-cam serve`
+
+```bash
+thor-cam serve --port 8765 --size 1920x1440            # 默认只监听 127.0.0.1；局域网访问加 --host 0.0.0.0
+```
+
+| 接口 | 作用 |
+|---|---|
+| `GET /status` | 分辨率、帧率、曝光/增益/色温/镜头位置、录像状态 |
+| `GET /frame.jpg?max_w=1280&q=85` | 取最新一帧（给 OpenCV/YOLO 识别用） |
+| `GET /mjpeg?max_w=960` | MJPEG 实时流（浏览器 / `cv2.VideoCapture` 可直接打开） |
+| `POST /focus` | `{"mode":"auto","u":0.5,"v":0.5,"wait":true}` / `{"mode":"infinity"}` / `{"mode":"manual","lens":30}` |
+| `POST /config` | `{"exposure_us":15000,"gain":3}` / `{"ae_enable":true,"ev":0.7}` / `{"wb_gains":[1.6,2.1]}` / `{"awb_enable":true}` |
+| `POST /photo` | `{"output":"/path.jpg","autofocus":true}` → 返回 JSON 元数据 |
+| `POST /video/start` · `POST /video/stop` | `{"output":"/path.mp4","audio":true,"segment":0}` |
+
+Python 示例：
+
+```python
+import cv2, requests
+api = "http://127.0.0.1:8765"
+requests.post(f"{api}/focus", json={"mode": "auto", "wait": True})
+cap = cv2.VideoCapture(f"{api}/mjpeg")
+ok, frame = cap.read()                       # 识别...
+if ok:
+    requests.post(f"{api}/photo", json={"output": "/home/ubuntu/Pictures/DCIM/hit.jpg"})
+```
+
+**实测（手机端）**：`photo` 自动/手动 12.6 MP（5–6 MB，手动参数精确生效：`exp=19999µs gain=4.0 wb=[1.6,2.2] lens=30.0`）；`video` 1080×1920 H.264 + AAC 182 帧；连拍 3 张间隔 1 s；`serve` 29.4 fps，`/status /frame.jpg /focus /config /photo /video/* /mjpeg` 全部返回正常。

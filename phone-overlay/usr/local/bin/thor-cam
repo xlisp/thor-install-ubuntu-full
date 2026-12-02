@@ -232,7 +232,7 @@ class FFmpegRecorder:
     """H.264 + optional boosted PipeWire AAC MP4 recorder (supports segmentation)."""
 
     def __init__(self, in_w, in_h, rotate_deg, out_path, with_audio=True,
-                 audio_gain_db=20, crf=22, segment_sec=0):
+                 audio_gain_db=24, crf=22, segment_sec=0):
         self.in_w = in_w & ~1
         self.in_h = in_h & ~1
         self.rotate_deg = rotate_deg
@@ -708,7 +708,7 @@ class CameraEngine:
             **meta,
         }
 
-    def start_video(self, out_path=None, with_audio=True, audio_gain_db=20, crf=22, segment_sec=0):
+    def start_video(self, out_path=None, with_audio=True, audio_gain_db=24, crf=22, segment_sec=0):
         with self.rec_lock:
             if self.recorder is not None and self.recorder.active:
                 raise RuntimeError("Recording already active")
@@ -892,7 +892,7 @@ def make_http_handler(engine):
                     res = engine.start_video(
                         out_path=body.get("output"),
                         with_audio=bool(body.get("audio", True)),
-                        audio_gain_db=int(body.get("audio_gain", 20)),
+                        audio_gain_db=int(body.get("audio_gain", 24)),
                         crf=int(body.get("crf", 22)),
                         segment_sec=int(body.get("segment", 0)),
                     )
@@ -1097,7 +1097,7 @@ def main():
     p_video.add_argument("--segment", type=int, default=0, help="Auto-split MP4 every N seconds (great for meteor watch)")
     p_video.add_argument("--crf", type=int, default=22, help="H.264 CRF quality (lower=better, default 22)")
     p_video.add_argument("--no-audio", action="store_true", help="Disable microphone audio")
-    p_video.add_argument("--audio-gain", type=int, default=20, help="Mic boost in dB (default 20)")
+    p_video.add_argument("--audio-gain", type=int, default=24, help="Mic boost in dB (default 24)")
     p_video.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
     p_video.set_defaults(func=cmd_video)
 

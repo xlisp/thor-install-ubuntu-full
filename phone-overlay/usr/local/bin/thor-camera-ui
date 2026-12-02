@@ -7,7 +7,7 @@ Features:
 - iPhone-style Touch-to-Focus: tap anywhere on the viewfinder for fast,
   pipeline-synchronized ROI contrast autofocus (2-stage sweep + parabolic lock)
 - Pro Manual Mode (M): live manual Shutter Speed + ISO/Gain + Manual Focus slider
-- H.264 + PipeWire AAC MP4 video recording with +20 dB speech boost & limiter,
+- H.264 + PipeWire AAC MP4 video recording with +24 dB speech boost & limiter,
   supporting live touch-to-focus during recording
 """
 import math
@@ -256,12 +256,12 @@ class TouchAFController:
 class VideoRecorder:
     """Background H.264 + AAC MP4 recorder driven by ffmpeg + PipeWire mic.
 
-    Applies +20 dB microphone gain + 80Hz high-pass + peak limiter so voices
+    Applies +24 dB microphone gain + 80Hz high-pass + peak limiter so voices
     recorded on Xiaomi 12S Ultra's low-gain DMICs are loud, clear, and unclipped.
     """
 
     def __init__(self, in_width, in_height, rotate_deg, out_path,
-                 with_audio=True, audio_gain_db=20, crf=22):
+                 with_audio=True, audio_gain_db=24, crf=22):
         self.in_width = in_width & ~1
         self.in_height = in_height & ~1
         self.rotate_deg = rotate_deg
@@ -1069,7 +1069,7 @@ class ThorCameraApp(Gtk.Window):
         sw = self.actual_w // ds
         sh = self.actual_h // ds
         out_path = os.path.join(VIDEO_DIR, datetime.now().strftime("VID_%Y%m%d_%H%M%S.mp4"))
-        rec = VideoRecorder(sw, sh, self.rotate_deg, out_path, with_audio=True, audio_gain_db=20)
+        rec = VideoRecorder(sw, sh, self.rotate_deg, out_path, with_audio=True, audio_gain_db=24)
         try:
             rec.start()
         except Exception as e:

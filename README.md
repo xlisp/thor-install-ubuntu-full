@@ -15,7 +15,7 @@
 | 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板（[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
 | 5G 移动网络 | ✅ **Snapdragon X65 5G NR SA + IPA v5.1 + QMAPv5 双栈（IPv4/IPv6）**，开机自动联网、断 WiFi 自动切换、室内实测 103.4 Mbps / 34.9 ms（[docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)） |
 | 电话 / 短信 / 音频 | ✅ **双向 VoLTE/VoNR 清晰通话（呼出 + 呼入响铃接听）+ 中英文短信 + PipeWire/SMPlayer 桌面音频全通**（自研 `thor-imsd`、修复 `ModemManager` netlink UAF、`XIAOMI-THOR-tplg.bin`、`CS35L41` 双功放校准 + TLMM 52 听筒切换 + `WCD938x` 双通道无冲突麦克风 + 桌面 `电话`/`短信`，[docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)） |
-| 主摄像头（1 英寸大底） | ✅ **Sony IMX989（50.3 MP 1 英寸传感器，3-trio MIPI C-PHY @ 2.947 Gsym/s）+ AK7316 对焦马达 + P24C128F EEPROM**，Adreno 730 OpenGL ES 3.2 GPU 加速 `libcamera` 软 ISP 30 fps 实时出图、对比度自动对焦/手动对焦与桌面 `相机` 应用（[docs/08-imx989-camera-bringup.md](docs/08-imx989-camera-bringup.md)） |
+| 主摄像头（1 英寸大底） | ✅ **Sony IMX989（50.3 MP 1 英寸传感器，3-trio MIPI C-PHY @ 2.947 Gsym/s）+ AK7316 对焦马达 + P24C128F EEPROM**，Adreno 730 OpenGL ES 3.2 GPU 加速 `libcamera` 软 ISP 30 fps 实时出图、5 段 CCM 色彩校正、类 iPhone 点击对焦/手动对焦、12.6 MP 拍照、H.264+AAC 录像、专业手动模式（快门/增益/白平衡）与桌面 `相机` 应用，另附 `thor-cam` 命令行/HTTP 自动化拍摄工具（[docs/08-imx989-camera-bringup.md](docs/08-imx989-camera-bringup.md)） |
 | USB OTG | ✅ **Type-C 双角色（Host ↔ Device）**，UCSI 自动切换，内置 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口驱动（[docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
 | 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + 电话/短信/音频 + **IMX989 1英寸主摄相机** + 软键盘 + SSH/ADB） |
 | 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |

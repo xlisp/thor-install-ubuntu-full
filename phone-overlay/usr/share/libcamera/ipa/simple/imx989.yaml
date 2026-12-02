@@ -1,15 +1,39 @@
 # SPDX-License-Identifier: CC0-1.0
 # Xiaomi 12S Ultra (thor) main camera (Sony IMX989 + AK7316 lens actuator)
+# 5-zone Color Correction Matrices derived from IMX989 spectral calibration
+# with neutral green-tint compensation for libcamera simple gray-world AWB.
 %YAML 1.1
 ---
 version: 1
 algorithms:
   - BlackLevel:
   - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2300
+          ccm: [  1.5306, -0.7391,  0.2235,
+                 -0.2466,  1.0967,  0.1049,
+                  0.0694, -1.1247,  2.0803 ]
+        - ct: 2900
+          ccm: [  1.5329, -0.6692,  0.1513,
+                 -0.2381,  1.0812,  0.1118,
+                  0.0580, -1.0557,  2.0227 ]
+        - ct: 4000
+          ccm: [  1.5776, -0.4933, -0.0693,
+                 -0.2366,  1.3227, -0.1311,
+                  0.0825, -0.8826,  1.8251 ]
+        - ct: 5000
+          ccm: [  1.6128, -0.6060,  0.0081,
+                 -0.2263,  1.3113, -0.1299,
+                  0.0436, -0.9334,  1.9147 ]
+        - ct: 6500
+          ccm: [  1.6247, -0.4581, -0.1516,
+                 -0.2908,  1.3910, -0.1452,
+                  0.0112, -0.8377,  1.8516 ]
   - Adjust:
   - Agc:
   - Af:
-      settleFrames: 0
-      coarseStep: 10
-      fineStep: 2
+      settleFrames: 1
+      coarseStep: 6
+      fineStep: 1.5
 ...

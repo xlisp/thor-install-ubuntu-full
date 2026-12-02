@@ -75,4 +75,6 @@
   - `IPASoft: Exposure 8-10024, gain 1-64`，自动启用 **Mesa 26.0.8 OpenGL ES 3.2（Adreno 730 EGL）** 去拜耳；
   - `1920×1440` 稳定 **30.00 fps**，`4096×3072`（12.6 MP）最高 **30.00 fps**；
   - 暴露完整 `AfMode`（`Manual / Auto / Continuous`）、`AfTrigger` 与 `LensPosition [0..100]` 控制；
-  - 桌面提供 **相机**（`thor-camera-ui`）触屏应用，支持实时取景、点击对焦/手动对焦滑块、旋转切换、分辨率切换与一键拍照保存到 `~/Pictures/DCIM/`。
+  - **5 色温分区色彩校正矩阵（CCM）**：基于 IMX989 标定参数在 `imx989.yaml` 中配置 `2300K / 2900K / 4000K / 5000K / 6500K` 五段 3×3 CCM（运行于 Adreno 730 GPU 着色器，无额外 CPU 开销），同时配合 `Contrast=1.14` / `Saturation=1.05` 消除无 CCM 时的画面泛绿与暗部发灰问题；
+  - **类 iPhone 点击对焦（Touch-to-Focus）**：`thor-camera-ui` 在点击取景框任意位置后，将屏幕坐标精确逆映射至原始传感器 ROI 区域，使用 `AfModeManual` + 管线元数据同步（等待 `LensPosition` 到位并稳定 1 帧曝光），执行「粗扫（EEPROM 标定无穷远~微距区间）→ 细扫 → 抛物线亚步长峰值拟合」锁定焦点，并在取景框绘制动画黄色对焦框 → 合焦转绿；
+  - **MP4 视频录制（H.264 + PipeWire AAC 音频）**：`thor-camera-ui` 内置后台 `ffmpeg` 编码线程，将原始 `bgr0` 帧流式送入 `libx264`（NEON 加速旋转）并同步采集 PipeWire 默认麦克风（`48 kHz` 立体声 AAC），实测 `1440×1920 @ 30 fps` 零丢帧（`written=140, dropped=0`），支持录制期间实时点击切换焦点，视频保存至 `~/Videos/DCIM/VID_*.mp4`。

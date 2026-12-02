@@ -2,15 +2,13 @@
 """Xiaomi 12S Ultra (thor) IMX989 1-Inch Camera UI (GTK3 + libcamera).
 
 Features:
-- Adreno 730 GPU-accelerated libcamera Software ISP (30 fps) + 5-zone IMX989 CCM
+- Adreno 730 GPU-accelerated libcamera Software ISP + 5-zone IMX989 CCM
+- Default 12.6MP (4096x3072, JPEG quality 97, 4:4:4) crisp high-res photography
 - iPhone-style Touch-to-Focus: tap anywhere on the viewfinder for fast,
   pipeline-synchronized ROI contrast autofocus (2-stage sweep + parabolic lock)
-  with animated yellow->green reticle
-- Manual AK7316 lens focus slider (MF) + auto-sync on focus lock
-- H.264 + AAC MP4 video recording with PipeWire microphone audio & live rack-focus
-- Quick resolution switch (1920x1440 / 4096x3072 12.6MP / 1920x1080 16:9)
-- Upright rotation toggle (default 90 deg CW for portrait handset hold)
-- One-tap JPEG photo capture into ~/Pictures/DCIM/ and MP4 into ~/Videos/DCIM/
+- Pro Manual Mode (M): live manual Shutter Speed + ISO/Gain + Manual Focus slider
+- H.264 + PipeWire AAC MP4 video recording with +20 dB speech boost & limiter,
+  supporting live touch-to-focus during recording
 """
 import math
 import mmap
@@ -35,14 +33,17 @@ VIDEO_DIR = os.path.expanduser("~/Videos/DCIM")
 os.makedirs(PHOTO_DIR, exist_ok=True)
 os.makedirs(VIDEO_DIR, exist_ok=True)
 
+# Default to 12.6MP full-sensor mode so photos have full IMX989 detail (3-10 MB)
 MODES = [
-    ("预览 1920×1440 (4:3)", 1920, 1440),
     ("高清 4096×3072 (12.6MP)", 4096, 3072),
+    ("流畅 1920×1440 (4:3)", 1920, 1440),
     ("视频 1920×1080 (16:9)", 1920, 1080),
 ]
 
 # Calibrated from Xiaomi 12S Ultra IMX989 EEPROM (afCaliInfoOffset):
 # Infinity ≈ 19.1, 10cm Macro ≈ 45.7, Super Macro ≈ 58.3 (0..100 scale)
+INFINITY_LENS = 19.1
+MACRO_LENS = 46.0
 COARSE_POSITIONS = [14.0, 22.0, 30.0, 38.0, 46.0, 56.0, 68.0]
 MACRO_EXT_POSITIONS = [78.0, 88.0]
 FINE_OFFSETS = [-5.0, -2.5, 0.0, 2.5, 5.0]
@@ -77,7 +78,6 @@ def _compute_roi_sharpness(bgra, su, sv):
     cx = int(np.clip(su * w, half, w - half))
     cy = int(np.clip(sv * h, half, h - half))
     patch = bgra[cy - half:cy + half, cx - half:cx + half, 1]
-    # Keep patch <= 256px for <0.6ms numpy cost even in 12.6MP mode
     ds = max(1, patch.shape[0] // 256)
     g = patch[::ds, ::ds].astype(np.float32)
     mean_g = max(float(g.mean()), 8.0)
@@ -98,7 +98,7 @@ class TouchAFController:
     def __init__(self):
         self.lock = threading.Lock()
         self.manual_mode = False
-        self.state = "IDLE"  # IDLE, SCANNING, LOCKED, MANUAL
+        self.state = "IDLE"
         self.target_lens = 28.0
         self.view_u = 0.5
         self.view_v = 0.5
@@ -108,8 +108,7 @@ class TouchAFController:
         self.lock_time = 0.0
         self.reticle_visible_until = 0.0
 
-        # Scan state machine
-        self._phase = None  # "COARSE", "EXTEND", "FINE"
+        self._phase = None
         self._queue = []
         self._samples = []
         self._wait_lens_frames = 0
@@ -132,7 +131,6 @@ class TouchAFController:
             self._phase = "COARSE"
             self._macro_extended = False
             self._samples = []
-            # Scan nearest end first to reduce initial lens travel
             pts = list(COARSE_POSITIONS)
             if abs(self.target_lens - pts[-1]) < abs(self.target_lens - pts[0]):
                 pts.reverse()
@@ -167,12 +165,10 @@ class TouchAFController:
         self._settle_left = 1
 
     def on_frame(self, bgra, md_lens):
-        """Process one incoming frame; returns newly locked lens pos or None."""
         with self.lock:
             if self.state != "SCANNING":
                 return None
 
-            # Wait for pipeline metadata to confirm our target lens position
             if not self._lens_reached:
                 self._wait_lens_frames += 1
                 if (
@@ -183,7 +179,6 @@ class TouchAFController:
                     self._settle_left = 1
                 return None
 
-            # Wait 1 exposure frame after lens arrival for crisp settled image
             if self._settle_left > 0:
                 self._settle_left -= 1
                 return None
@@ -191,7 +186,6 @@ class TouchAFController:
             su, sv = self.sensor_u, self.sensor_v
             cur_pos = self.target_lens
 
-        # Compute ROI sharpness outside lock
         score = _compute_roi_sharpness(bgra, su, sv)
 
         with self.lock:
@@ -203,10 +197,8 @@ class TouchAFController:
                 self._advance_to_next_point()
                 return None
 
-            # Phase completed
             if self._phase == "COARSE":
                 best_pos, _ = max(self._samples, key=lambda x: x[1])
-                # Extend toward extreme macro if peak hit macro boundary
                 if best_pos >= COARSE_POSITIONS[-1] - 0.1 and not self._macro_extended:
                     self._macro_extended = True
                     self._queue = list(MACRO_EXT_POSITIONS)
@@ -226,7 +218,6 @@ class TouchAFController:
                 self._advance_to_next_point()
                 return None
 
-            # FINE phase finished -> parabolic sub-step peak interpolation
             pts = sorted(self._samples, key=lambda x: x[0])
             best_idx = max(range(len(pts)), key=lambda i: pts[i][1])
             best_pos = pts[best_idx][0]
@@ -265,11 +256,12 @@ class TouchAFController:
 class VideoRecorder:
     """Background H.264 + AAC MP4 recorder driven by ffmpeg + PipeWire mic.
 
-    Receives unrotated sensor frames (bgr0) to avoid expensive Python np.rot90
-    copies in the camera thread, and performs rotation inside ffmpeg in C/NEON.
+    Applies +20 dB microphone gain + 80Hz high-pass + peak limiter so voices
+    recorded on Xiaomi 12S Ultra's low-gain DMICs are loud, clear, and unclipped.
     """
 
-    def __init__(self, in_width, in_height, rotate_deg, out_path, with_audio=True):
+    def __init__(self, in_width, in_height, rotate_deg, out_path,
+                 with_audio=True, audio_gain_db=20, crf=22):
         self.in_width = in_width & ~1
         self.in_height = in_height & ~1
         self.rotate_deg = rotate_deg
@@ -279,6 +271,8 @@ class VideoRecorder:
             self.width, self.height = self.in_width, self.in_height
         self.out_path = out_path
         self.with_audio = with_audio
+        self.audio_gain_db = audio_gain_db
+        self.crf = crf
         self.q = queue.Queue(maxsize=12)
         self.proc = None
         self.thread = None
@@ -318,11 +312,16 @@ class VideoRecorder:
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-tune", "zerolatency",
-            "-crf", "22",
+            "-crf", str(self.crf),
             "-fps_mode", "vfr",
         ]
         if use_audio:
-            cmd += ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000", "-shortest"]
+            af = f"highpass=f=80,volume={self.audio_gain_db}dB,alimiter=limit=0.95"
+            cmd += [
+                "-af", af,
+                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000",
+                "-shortest",
+            ]
         cmd += ["-movflags", "+faststart", self.out_path]
         return cmd
 
@@ -424,17 +423,27 @@ class ThorCameraApp(Gtk.Window):
         self.mmaps = {}
         self.running = False
         self.worker = None
-        self.mode_idx = 0
-        self.rotate_deg = 90  # Default upright for Xiaomi 12S Ultra portrait hold
+        self.mode_idx = 0  # Default: 4096x3072 12.6MP full resolution!
+        self.rotate_deg = 90
         self.pending_capture = False
         self.warmup_frames = 0
-        self.actual_w = 1920
-        self.actual_h = 1440
-        self.actual_stride = 1920 * 4
+        self.actual_w = 4096
+        self.actual_h = 3072
+        self.actual_stride = 4096 * 4
+
+        # Pro / Manual Exposure state
+        self.ae_lock = threading.Lock()
+        self.manual_ae = False
+        self.manual_exp_us = 10000   # 10ms (1/100s)
+        self.manual_gain = 2.0       # ISO 200
+        self.ev_bias = 0.0
+        self.last_exp_us = 10000
+        self.last_gain = 1.0
+        self._syncing_pro = False
 
         # Touch-to-Focus controller
         self.af = TouchAFController()
-        self.view_rect = None  # (dx, dy, disp_w, disp_h)
+        self.view_rect = None
         self._updating_slider = False
 
         # Video recorder
@@ -461,12 +470,15 @@ class ThorCameraApp(Gtk.Window):
             window { background-color: #0e0e11; color: #f2f2f7; }
             button {
                 font-size: 14px; font-weight: 600;
-                padding: 10px 14px; border-radius: 12px;
+                padding: 9px 12px; border-radius: 12px;
                 background-image: none; background-color: #24242c; color: #ffffff;
                 border: 1px solid #383844;
             }
             button:active { background-color: #3d3d4c; }
             button:disabled { opacity: 0.45; }
+            button.pro-on {
+                background-color: #ff9f0a; color: #111114; border-color: #ffd60a;
+            }
             button.shutter {
                 background-color: #f5f5f7; color: #111114;
                 border: 3px solid #8e8e93;
@@ -488,6 +500,7 @@ class ThorCameraApp(Gtk.Window):
                 min-height: 58px; min-width: 126px;
             }
             label.status { font-size: 13px; color: #d0d0dc; }
+            label.pro { font-size: 12px; color: #ffd60a; min-width: 92px; }
         """)
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
@@ -497,13 +510,17 @@ class ThorCameraApp(Gtk.Window):
         root.set_border_width(8)
         self.add(root)
 
-        # Top bar: mode + rotate + gallery
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Top bar: mode + rotate + Pro M + gallery
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.mode_btn = Gtk.Button(label=MODES[self.mode_idx][0])
         self.mode_btn.connect("clicked", self.on_cycle_mode)
         top.pack_start(self.mode_btn, True, True, 0)
 
-        self.rot_btn = Gtk.Button(label=f"旋转 {self.rotate_deg}°")
+        self.pro_btn = Gtk.Button(label="M 手动")
+        self.pro_btn.connect("clicked", self.on_toggle_pro)
+        top.pack_start(self.pro_btn, False, False, 0)
+
+        self.rot_btn = Gtk.Button(label=f"{self.rotate_deg}°")
         self.rot_btn.connect("clicked", self.on_cycle_rotate)
         top.pack_start(self.rot_btn, False, False, 0)
 
@@ -513,12 +530,12 @@ class ThorCameraApp(Gtk.Window):
         root.pack_start(top, False, False, 0)
 
         # Status line
-        self.status_lbl = Gtk.Label(label="正在启动 IMX989 主摄...")
+        self.status_lbl = Gtk.Label(label="正在启动 IMX989 1英寸主摄...")
         self.status_lbl.get_style_context().add_class("status")
         self.status_lbl.set_xalign(0.0)
         root.pack_start(self.status_lbl, False, False, 0)
 
-        # Viewfinder canvas (tap anywhere for iPhone-style touch-to-focus)
+        # Viewfinder canvas
         self.darea = Gtk.DrawingArea()
         self.darea.set_hexpand(True)
         self.darea.set_vexpand(True)
@@ -526,6 +543,34 @@ class ThorCameraApp(Gtk.Window):
         self.darea.connect("draw", self.on_draw)
         self.darea.connect("button-press-event", self.on_tap_viewfinder)
         root.pack_start(self.darea, True, True, 0)
+
+        # Collapsible Pro Manual Exposure / ISO box (shown when M 手动 is active)
+        self.pro_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        exp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.exp_lbl = Gtk.Label(label="快门 1/100s")
+        self.exp_lbl.get_style_context().add_class("pro")
+        exp_row.pack_start(self.exp_lbl, False, False, 0)
+        # Log-scale slider 0..100 mapping 100us (1/10000s) .. 30000us (1/33s)
+        self.exp_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.exp_scale.set_draw_value(False)
+        self.exp_scale.set_value(80)
+        self.exp_scale.connect("value-changed", self.on_exp_slider)
+        exp_row.pack_start(self.exp_scale, True, True, 0)
+        self.pro_box.pack_start(exp_row, False, False, 0)
+
+        iso_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.iso_lbl = Gtk.Label(label="增益 2.0x")
+        self.iso_lbl.get_style_context().add_class("pro")
+        iso_row.pack_start(self.iso_lbl, False, False, 0)
+        # Log-scale slider 0..100 mapping 1.0x .. 64.0x
+        self.iso_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.iso_scale.set_draw_value(False)
+        self.iso_scale.set_value(17)
+        self.iso_scale.connect("value-changed", self.on_iso_slider)
+        iso_row.pack_start(self.iso_scale, True, True, 0)
+        self.pro_box.pack_start(iso_row, False, False, 0)
+        self.pro_box.set_no_show_all(True)
+        root.pack_start(self.pro_box, False, False, 0)
 
         # Focus controls row
         focus_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -538,6 +583,11 @@ class ThorCameraApp(Gtk.Window):
         self.focus_scale.set_sensitive(False)
         self.focus_scale.connect("value-changed", self.on_focus_slider)
         focus_row.pack_start(self.focus_scale, True, True, 0)
+
+        inf_btn = Gtk.Button(label="∞")
+        inf_btn.set_tooltip_text("手动锁定无穷远焦点 (星空/远景)")
+        inf_btn.connect("clicked", self.on_focus_infinity)
+        focus_row.pack_end(inf_btn, False, False, 0)
         root.pack_start(focus_row, False, False, 0)
 
         # Bottom action row: Refocus | Photo Shutter | Record Video
@@ -570,6 +620,32 @@ class ThorCameraApp(Gtk.Window):
             self._updating_slider = False
             return False
         GLib.idle_add(_do)
+
+    @staticmethod
+    def _exp_from_slider(val):
+        # 0..100 -> 100us .. 30000us (log scale)
+        return int(round(100.0 * (300.0 ** (val / 100.0))))
+
+    @staticmethod
+    def _slider_from_exp(exp_us):
+        exp_us = max(100.0, min(30000.0, float(exp_us)))
+        return 100.0 * math.log(exp_us / 100.0) / math.log(300.0)
+
+    @staticmethod
+    def _gain_from_slider(val):
+        # 0..100 -> 1.0x .. 64.0x (log scale)
+        return round(64.0 ** (val / 100.0), 2)
+
+    @staticmethod
+    def _slider_from_gain(gain):
+        gain = max(1.0, min(64.0, float(gain)))
+        return 100.0 * math.log(gain) / math.log(64.0)
+
+    @staticmethod
+    def _fmt_shutter(exp_us):
+        if exp_us >= 10000:
+            return f"{exp_us / 1000.0:.1f}ms"
+        return f"1/{int(round(1_000_000.0 / max(1, exp_us)))}s"
 
     def start_camera(self):
         self.stop_camera()
@@ -659,13 +735,25 @@ class ThorCameraApp(Gtk.Window):
             self.cam = None
 
     def _apply_controls(self, req):
-        # Always drive AK7316 directly via LensPosition so our Touch-to-Focus
-        # ROI contrast AF never conflicts with libcamera's center-only AF.
         req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
         req.set_control(lc.controls.LensPosition, float(self.af.get_target_lens()))
-        # Subtle S-curve contrast & saturation for crisp natural colors
+        with self.ae_lock:
+            manual_ae = self.manual_ae
+            exp_us = self.manual_exp_us
+            gain = self.manual_gain
+            ev = self.ev_bias
         try:
-            req.set_control(lc.controls.Contrast, 1.14)
+            if manual_ae:
+                req.set_control(lc.controls.AeEnable, False)
+                req.set_control(lc.controls.ExposureTime, int(exp_us))
+                req.set_control(lc.controls.AnalogueGain, float(gain))
+            else:
+                req.set_control(lc.controls.AeEnable, True)
+                req.set_control(lc.controls.ExposureValue, float(ev))
+        except Exception:
+            pass
+        try:
+            req.set_control(lc.controls.Contrast, 1.12)
             req.set_control(lc.controls.Saturation, 1.05)
         except Exception:
             pass
@@ -690,12 +778,10 @@ class ThorCameraApp(Gtk.Window):
         mm = self.mmaps[buf]
         w, h, stride = self.actual_w, self.actual_h, self.actual_stride
         raw = np.frombuffer(mm, dtype=np.uint8, count=stride * h).reshape(h, stride)
-        # XRGB8888 in little-endian memory is [B, G, R, X] (== ffmpeg bgr0)
         bgra = raw[:, :w * 4].reshape(h, w, 4)
         md = req.metadata
         md_lens = md.get(lc.controls.LensPosition, None)
 
-        # Trigger automatic center focus once AE/AWB have warmed up on start
         if self.warmup_frames > 0:
             self.warmup_frames -= 1
             if self.warmup_frames == 0 and not self.af.manual_mode:
@@ -705,7 +791,7 @@ class ThorCameraApp(Gtk.Window):
             if locked_pos is not None:
                 self._sync_slider(locked_pos)
 
-        # Save full-res photo if requested
+        # Save full-res JPEG photo (4:4:4 quality=97 for full IMX989 detail)
         if self.pending_capture:
             self.pending_capture = False
             rgb_full = _rotate_array(bgra[:, :, 2::-1].copy(), self.rotate_deg)
@@ -735,21 +821,19 @@ class ThorCameraApp(Gtk.Window):
             exp = md.get(lc.controls.ExposureTime, 0)
             gain = md.get(lc.controls.AnalogueGain, 1.0)
             ct = md.get(lc.controls.ColourTemperature, 0)
+            self.last_exp_us = exp or self.last_exp_us
+            self.last_gain = gain or self.last_gain
             af_state, _, _, _, _, _, tgt_lens = self.af.get_overlay_info()
-            af_map = {
-                "IDLE": "就绪",
-                "SCANNING": "对焦中",
-                "LOCKED": "已合焦",
-                "MANUAL": "手动",
-            }
+            af_map = {"IDLE": "就绪", "SCANNING": "对焦中", "LOCKED": "已合焦", "MANUAL": "手动"}
             af_txt = af_map.get(af_state, af_state)
+            mode_tag = "M" if self.manual_ae else "A"
             rec_tag = ""
             if rec is not None and rec.active:
                 el = int(now - rec.start_t)
                 rec_tag = f" | 🔴 REC {el//60:02d}:{el%60:02d}"
             saved = f" · {os.path.basename(self.last_saved)}" if self.last_saved else ""
             self._set_status(
-                f"IMX989 {w}×{h} | {self.fps:.1f}fps | {exp/1000:.1f}ms {gain:.1f}x {ct}K | {af_txt}({tgt_lens:.1f}){rec_tag}{saved}"
+                f"IMX989 {w}×{h} | {self.fps:.1f}fps | [{mode_tag}] {self._fmt_shutter(exp)} {gain:.1f}x {ct}K | {af_txt}({tgt_lens:.1f}){rec_tag}{saved}"
             )
 
         with self.frame_lock:
@@ -764,10 +848,11 @@ class ThorCameraApp(Gtk.Window):
 
     def _save_jpeg(self, rgb_arr, fname):
         try:
-            Image.fromarray(rgb_arr).save(fname, quality=94)
+            Image.fromarray(rgb_arr).save(fname, quality=97, subsampling=0)
             self.last_saved = fname
             self.last_saved_dir = PHOTO_DIR
-            self._set_status(f"📸 已保存照片: {os.path.basename(fname)}")
+            mb = os.path.getsize(fname) / (1024 * 1024)
+            self._set_status(f"📸 已保存 {rgb_arr.shape[1]}×{rgb_arr.shape[0]} ({mb:.1f} MB): {os.path.basename(fname)}")
         except Exception as e:
             self._set_status(f"保存失败: {e}")
 
@@ -811,22 +896,20 @@ class ThorCameraApp(Gtk.Window):
 
             if af_state == "SCANNING":
                 dt = now - tap_t
-                # Smooth iOS-style shrink-in + gentle breathing pulse
                 shrink = 1.0 + 0.35 * max(0.0, 1.0 - dt / 0.16)
                 pulse = 1.0 + 0.04 * math.sin(dt * 15.0)
                 sz = base_sz * shrink * pulse
-                r_col, g_col, b_col, alpha = 1.0, 0.84, 0.04, 0.95  # iOS yellow
+                r_col, g_col, b_col, alpha = 1.0, 0.84, 0.04, 0.95
                 tag = "对焦中..."
             else:
                 rem = vis_until - now
                 alpha = min(0.95, max(0.0, rem / 0.6))
                 sz = base_sz * 0.96
-                r_col, g_col, b_col = 0.20, 0.84, 0.38  # crisp green lock
+                r_col, g_col, b_col = 0.20, 0.84, 0.38
                 tag = "已对焦"
 
             half = sz * 0.5
             tick = sz * 0.14
-            # Subtle dark drop shadow for visibility on bright areas
             cr.save()
             cr.set_line_width(4.0)
             cr.set_source_rgba(0.0, 0.0, 0.0, alpha * 0.45)
@@ -836,7 +919,6 @@ class ThorCameraApp(Gtk.Window):
             cr.set_line_width(2.2)
             cr.set_source_rgba(r_col, g_col, b_col, alpha)
             cr.rectangle(rx - half, ry - half, sz, sz)
-            # 4 inward midpoint tick marks like iPhone Camera
             cr.move_to(rx, ry - half); cr.line_to(rx, ry - half + tick)
             cr.move_to(rx, ry + half); cr.line_to(rx, ry + half - tick)
             cr.move_to(rx - half, ry); cr.line_to(rx - half + tick, ry)
@@ -864,14 +946,11 @@ class ThorCameraApp(Gtk.Window):
         if rec is not None and rec.active:
             el = int(now - rec.start_t)
             rec_txt = f"REC  {el // 60:02d}:{el % 60:02d}"
-            px = dx + 16
-            py = dy + 16
-            pw, ph = 118, 32
+            px, py, pw, ph = dx + 16, dy + 16, 118, 32
             cr.save()
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.62)
             cr.rectangle(px, py, pw, ph)
             cr.fill()
-            # Blinking red dot
             dot_a = 1.0 if int(now * 2) % 2 == 0 else 0.3
             cr.set_source_rgba(0.95, 0.22, 0.20, dot_a)
             cr.arc(px + 16, py + ph / 2.0, 6.0, 0, 2 * math.pi)
@@ -883,7 +962,6 @@ class ThorCameraApp(Gtk.Window):
             cr.show_text(rec_txt)
             cr.restore()
 
-        # Shutter flash
         if now < self.flash_until:
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.6)
             cr.paint()
@@ -923,10 +1001,56 @@ class ThorCameraApp(Gtk.Window):
             self.focus_scale.set_sensitive(False)
             self.af.trigger_tap(0.5, 0.5, self.rotate_deg, show_reticle=True)
 
+    def on_focus_infinity(self, btn):
+        self.af.set_manual(True, INFINITY_LENS)
+        self._sync_slider(INFINITY_LENS)
+        self.af_btn.set_label("MF: 无穷远 ∞")
+        self.focus_scale.set_sensitive(True)
+
     def on_focus_slider(self, scale):
         if self._updating_slider:
             return
         self.af.set_manual_pos(scale.get_value())
+
+    def on_toggle_pro(self, btn):
+        with self.ae_lock:
+            self.manual_ae = not self.manual_ae
+            en = self.manual_ae
+            if en:
+                self.manual_exp_us = int(max(100, min(30000, self.last_exp_us)))
+                self.manual_gain = float(max(1.0, min(64.0, self.last_gain)))
+        ctx = btn.get_style_context()
+        if en:
+            ctx.add_class("pro-on")
+            btn.set_label("M 手动中")
+            self._syncing_pro = True
+            self.exp_scale.set_value(self._slider_from_exp(self.manual_exp_us))
+            self.iso_scale.set_value(self._slider_from_gain(self.manual_gain))
+            self.exp_lbl.set_text(f"快门 {self._fmt_shutter(self.manual_exp_us)}")
+            self.iso_lbl.set_text(f"增益 {self.manual_gain:.1f}x")
+            self._syncing_pro = False
+            self.pro_box.set_no_show_all(False)
+            self.pro_box.show_all()
+        else:
+            ctx.remove_class("pro-on")
+            btn.set_label("M 手动")
+            self.pro_box.hide()
+
+    def on_exp_slider(self, scale):
+        if self._syncing_pro:
+            return
+        exp_us = self._exp_from_slider(scale.get_value())
+        with self.ae_lock:
+            self.manual_exp_us = exp_us
+        self.exp_lbl.set_text(f"快门 {self._fmt_shutter(exp_us)}")
+
+    def on_iso_slider(self, scale):
+        if self._syncing_pro:
+            return
+        gain = self._gain_from_slider(scale.get_value())
+        with self.ae_lock:
+            self.manual_gain = gain
+        self.iso_lbl.set_text(f"增益 {gain:.1f}x")
 
     def on_shutter(self, btn):
         self.pending_capture = True
@@ -940,12 +1064,12 @@ class ThorCameraApp(Gtk.Window):
             threading.Thread(target=self._stop_recording_async, daemon=True).start()
 
     def _start_recording(self):
-        # Downsample 2x if recording while in 12.6MP photo mode so H.264 stays smooth
+        # Downsample 2x if recording while in 12.6MP mode -> crisp 2048x1536 (2K!) at full speed
         ds = 2 if self.actual_w >= 3840 else 1
         sw = self.actual_w // ds
         sh = self.actual_h // ds
         out_path = os.path.join(VIDEO_DIR, datetime.now().strftime("VID_%Y%m%d_%H%M%S.mp4"))
-        rec = VideoRecorder(sw, sh, self.rotate_deg, out_path, with_audio=True)
+        rec = VideoRecorder(sw, sh, self.rotate_deg, out_path, with_audio=True, audio_gain_db=20)
         try:
             rec.start()
         except Exception as e:
@@ -960,7 +1084,7 @@ class ThorCameraApp(Gtk.Window):
         ctx = self.rec_btn.get_style_context()
         ctx.remove_class("rec")
         ctx.add_class("rec-active")
-        audio_txt = "含麦克风" if rec.with_audio else "仅画面"
+        audio_txt = "含增强麦克风" if rec.with_audio else "仅画面"
         self._set_status(f"🔴 开始录像 ({rec.width}×{rec.height}, {audio_txt}) · 录像中仍可点击对焦")
 
     def _stop_recording_sync(self):
@@ -1005,7 +1129,7 @@ class ThorCameraApp(Gtk.Window):
 
     def on_cycle_rotate(self, btn):
         self.rotate_deg = (self.rotate_deg + 90) % 360
-        self.rot_btn.set_label(f"旋转 {self.rotate_deg}°")
+        self.rot_btn.set_label(f"{self.rotate_deg}°")
 
     def on_open_gallery(self, btn):
         subprocess.Popen(["xdg-open", self.last_saved_dir])

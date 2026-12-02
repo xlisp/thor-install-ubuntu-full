@@ -1,0 +1,1098 @@
+#!/usr/bin/env python3
+"""thor-cam: CLI & HTTP/JSON automation controller for Xiaomi 12S Ultra IMX989.
+
+Designed for:
+- Scripted / headless high-res photo capture (auto & full manual exposure/ISO/WB/focus)
+- Astrophotography & meteor recording (infinity focus lock, fixed exposure/gain,
+  intervalometer burst, segmented overnight MP4 recording)
+- Computer vision / AI recognition (HTTP daemon serving instant /frame.jpg,
+  /mjpeg stream, /status, /config, /focus, /photo, /video/start, /video/stop)
+
+Examples:
+  # 12.6MP auto photo with ROI autofocus
+  thor-cam photo -o /tmp/test.jpg --json
+
+  # Manual night-sky / meteor photo (infinity focus, 30ms shutter, ISO 3200, 10 shots every 2s)
+  thor-cam photo --focus infinity --exposure 30000 --gain 32 --wb-gains 1.6,2.1 \
+                 --count 10 --interval 2 -o ~/Pictures/DCIM/meteor_{i}.jpg
+
+  # Meteor video recording (5-minute auto-segmented MP4s, infinity focus, max gain, no audio)
+  thor-cam video --size 1920x1080 --focus infinity --exposure 30000 --gain 48 \
+                 --no-audio --segment 300 --duration 0 -o ~/Videos/DCIM/meteor.mp4
+
+  # Start HTTP control daemon for external programs (OpenCV / YOLO / automation)
+  thor-cam serve --host 127.0.0.1 --port 8765 --size 1920x1440
+"""
+import argparse
+import io
+import json
+import mmap
+import os
+import queue
+import selectors
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+from PIL import Image
+import libcamera as lc
+
+PHOTO_DIR = os.path.expanduser("~/Pictures/DCIM")
+VIDEO_DIR = os.path.expanduser("~/Videos/DCIM")
+os.makedirs(PHOTO_DIR, exist_ok=True)
+os.makedirs(VIDEO_DIR, exist_ok=True)
+
+INFINITY_LENS = 19.1
+MACRO_LENS = 46.0
+COARSE_POSITIONS = [14.0, 22.0, 30.0, 38.0, 46.0, 56.0, 68.0]
+MACRO_EXT_POSITIONS = [78.0, 88.0]
+FINE_OFFSETS = [-5.0, -2.5, 0.0, 2.5, 5.0]
+
+
+def rotate_array(arr, deg):
+    if deg == 90:
+        return np.ascontiguousarray(np.rot90(arr, -1))
+    if deg == 180:
+        return np.ascontiguousarray(np.rot90(arr, 2))
+    if deg == 270:
+        return np.ascontiguousarray(np.rot90(arr, 1))
+    return np.ascontiguousarray(arr)
+
+
+def view_to_sensor_uv(u, v, rotate_deg):
+    if rotate_deg == 90:
+        return v, 1.0 - u
+    if rotate_deg == 180:
+        return 1.0 - u, 1.0 - v
+    if rotate_deg == 270:
+        return 1.0 - v, u
+    return u, v
+
+
+def compute_roi_sharpness(bgra, su, sv):
+    h, w, _ = bgra.shape
+    roi = max(96, int(min(w, h) * 0.18))
+    half = roi // 2
+    cx = int(np.clip(su * w, half, w - half))
+    cy = int(np.clip(sv * h, half, h - half))
+    patch = bgra[cy - half:cy + half, cx - half:cx + half, 1]
+    ds = max(1, patch.shape[0] // 256)
+    g = patch[::ds, ::ds].astype(np.float32)
+    mean_g = max(float(g.mean()), 8.0)
+    gx = g[:, 2:] - g[:, :-2]
+    gy = g[2:, :] - g[:-2, :]
+    ten = float(np.mean(gx * gx) + np.mean(gy * gy))
+    lap = (
+        g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:]
+        - 4.0 * g[1:-1, 1:-1]
+    )
+    lv = float(np.mean(lap * lap))
+    return (ten + 0.5 * lv) / (mean_g * mean_g)
+
+
+def parse_size(s):
+    parts = s.lower().split("x")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Invalid size '{s}', expected WxH")
+    return int(parts[0]), int(parts[1])
+
+
+def parse_pair(s):
+    parts = s.split(",")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Invalid pair '{s}', expected A,B")
+    return float(parts[0]), float(parts[1])
+
+
+class ROIAutoFocus:
+    """Pipeline-synchronized 2-stage + parabolic ROI contrast autofocus."""
+
+    def __init__(self, initial_lens=28.0):
+        self.lock = threading.Lock()
+        self.state = "IDLE"  # IDLE, SCANNING, LOCKED, MANUAL
+        self.target_lens = float(initial_lens)
+        self.sensor_u = 0.5
+        self.sensor_v = 0.5
+        self.last_score = 0.0
+        self._phase = None
+        self._queue = []
+        self._samples = []
+        self._wait_lens = 0
+        self._settle = 0
+        self._reached = False
+        self._extended = False
+
+    def set_manual(self, lens_pos):
+        with self.lock:
+            self.target_lens = float(np.clip(lens_pos, 0.0, 100.0))
+            self.state = "MANUAL"
+            self._phase = None
+            self._queue = []
+
+    def start_scan(self, view_u=0.5, view_v=0.5, rotate_deg=90):
+        su, sv = view_to_sensor_uv(view_u, view_v, rotate_deg)
+        with self.lock:
+            self.sensor_u, self.sensor_v = su, sv
+            self.state = "SCANNING"
+            self._phase = "COARSE"
+            self._extended = False
+            self._samples = []
+            pts = list(COARSE_POSITIONS)
+            if abs(self.target_lens - pts[-1]) < abs(self.target_lens - pts[0]):
+                pts.reverse()
+            self._queue = pts
+            self._next()
+
+    def _next(self):
+        self.target_lens = float(self._queue.pop(0))
+        self._reached = False
+        self._wait_lens = 0
+        self._settle = 1
+
+    def get_lens(self):
+        with self.lock:
+            return self.target_lens
+
+    def is_scanning(self):
+        with self.lock:
+            return self.state == "SCANNING"
+
+    def step(self, bgra, md_lens):
+        with self.lock:
+            if self.state != "SCANNING":
+                return None
+            if not self._reached:
+                self._wait_lens += 1
+                if (
+                    md_lens is not None
+                    and abs(float(md_lens) - self.target_lens) < 0.35
+                ) or self._wait_lens >= 5:
+                    self._reached = True
+                    self._settle = 1
+                return None
+            if self._settle > 0:
+                self._settle -= 1
+                return None
+            su, sv = self.sensor_u, self.sensor_v
+            cur_pos = self.target_lens
+
+        score = compute_roi_sharpness(bgra, su, sv)
+
+        with self.lock:
+            if self.state != "SCANNING":
+                return None
+            self._samples.append((cur_pos, score))
+            if self._queue:
+                self._next()
+                return None
+            if self._phase == "COARSE":
+                best_pos, best_sc = max(self._samples, key=lambda x: x[1])
+                if best_pos >= COARSE_POSITIONS[-1] - 0.1 and not self._extended:
+                    self._extended = True
+                    self._queue = list(MACRO_EXT_POSITIONS)
+                    self._next()
+                    return None
+                self._phase = "FINE"
+                fine_pts = []
+                for d in FINE_OFFSETS:
+                    p = round(float(np.clip(best_pos + d, 4.0, 98.0)), 1)
+                    if p not in fine_pts:
+                        fine_pts.append(p)
+                if abs(cur_pos - fine_pts[-1]) < abs(cur_pos - fine_pts[0]):
+                    fine_pts.reverse()
+                self._samples = []
+                self._queue = fine_pts
+                self._next()
+                return None
+
+            pts = sorted(self._samples, key=lambda x: x[0])
+            best_idx = max(range(len(pts)), key=lambda i: pts[i][1])
+            best_pos, best_sc = pts[best_idx]
+            if 0 < best_idx < len(pts) - 1:
+                x0, y0 = pts[best_idx - 1]
+                x1, y1 = pts[best_idx]
+                x2, y2 = pts[best_idx + 1]
+                denom = y0 - 2.0 * y1 + y2
+                if denom < -1e-12:
+                    step = (x2 - x0) * 0.5
+                    delta = max(-1.0, min(1.0, 0.5 * (y0 - y2) / denom))
+                    best_pos = float(np.clip(x1 + delta * step, 4.0, 98.0))
+            self.target_lens = round(best_pos, 1)
+            self.last_score = best_sc
+            self.state = "LOCKED"
+            self._phase = None
+            return self.target_lens
+
+
+class FFmpegRecorder:
+    """H.264 + optional boosted PipeWire AAC MP4 recorder (supports segmentation)."""
+
+    def __init__(self, in_w, in_h, rotate_deg, out_path, with_audio=True,
+                 audio_gain_db=20, crf=22, segment_sec=0):
+        self.in_w = in_w & ~1
+        self.in_h = in_h & ~1
+        self.rotate_deg = rotate_deg
+        self.out_path = out_path
+        self.with_audio = with_audio
+        self.audio_gain_db = audio_gain_db
+        self.crf = crf
+        self.segment_sec = segment_sec
+        self.q = queue.Queue(maxsize=16)
+        self.proc = None
+        self.thread = None
+        self.active = False
+        self.written = 0
+        self.dropped = 0
+        self.start_t = 0.0
+        self.error = None
+
+    def _build_cmd(self, use_audio):
+        vf = ["format=yuv420p"]
+        if self.rotate_deg == 90:
+            vf.append("transpose=1")
+        elif self.rotate_deg == 180:
+            vf.append("hflip,vflip")
+        elif self.rotate_deg == 270:
+            vf.append("transpose=2")
+
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-thread_queue_size", "64",
+            "-use_wallclock_as_timestamps", "1",
+            "-f", "rawvideo", "-pix_fmt", "bgr0",
+            "-s", f"{self.in_w}x{self.in_h}",
+            "-i", "pipe:0",
+        ]
+        if use_audio:
+            cmd += [
+                "-thread_queue_size", "512",
+                "-use_wallclock_as_timestamps", "1",
+                "-f", "pulse", "-i", "default",
+            ]
+        cmd += [
+            "-vf", ",".join(vf),
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-crf", str(self.crf), "-fps_mode", "vfr",
+        ]
+        if use_audio:
+            af = f"highpass=f=80,volume={self.audio_gain_db}dB,alimiter=limit=0.95"
+            cmd += ["-af", af, "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000", "-shortest"]
+
+        if self.segment_sec and self.segment_sec > 0:
+            base, ext = os.path.splitext(self.out_path)
+            ext = ext or ".mp4"
+            seg_pat = f"{base}_%Y%m%d_%H%M%S{ext}"
+            cmd += [
+                "-f", "segment", "-segment_time", str(self.segment_sec),
+                "-reset_timestamps", "1", "-strftime", "1",
+                "-segment_format_options", "movflags=+faststart",
+                seg_pat,
+            ]
+        else:
+            cmd += ["-movflags", "+faststart", self.out_path]
+        return cmd
+
+    def _spawn(self, use_audio):
+        env = os.environ.copy()
+        uid = os.getuid()
+        runtime_dir = env.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        pulse_sock = os.path.join(runtime_dir, "pulse", "native")
+        if os.path.exists(pulse_sock) and "PULSE_SERVER" not in env:
+            env["PULSE_SERVER"] = f"unix:{pulse_sock}"
+        return subprocess.Popen(
+            self._build_cmd(use_audio),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+
+    def start(self):
+        self.proc = self._spawn(self.with_audio)
+        time.sleep(0.15)
+        if self.proc.poll() is not None and self.with_audio:
+            self.with_audio = False
+            self.proc = self._spawn(False)
+            time.sleep(0.1)
+        if self.proc.poll() is not None:
+            err = self.proc.stderr.read().decode(errors="ignore").strip()
+            raise RuntimeError(err or "ffmpeg exited immediately")
+        self.active = True
+        self.start_t = time.monotonic()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def push(self, bgra):
+        if not self.active:
+            return
+        frame = bgra[:self.in_h, :self.in_w, :]
+        if not frame.flags["C_CONTIGUOUS"]:
+            frame = np.ascontiguousarray(frame)
+        try:
+            self.q.put_nowait(frame.tobytes())
+        except queue.Full:
+            self.dropped += 1
+
+    def _loop(self):
+        try:
+            while True:
+                item = self.q.get()
+                if item is None:
+                    break
+                if self.proc and self.proc.stdin:
+                    self.proc.stdin.write(item)
+                    self.written += 1
+        except (BrokenPipeError, OSError) as e:
+            self.error = str(e)
+            self.active = False
+
+    def stop(self):
+        self.active = False
+        try:
+            self.q.put(None, timeout=1.0)
+        except Exception:
+            pass
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=3.0)
+        if self.proc:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3.0)
+                except Exception:
+                    self.proc.kill()
+            if self.proc.stderr:
+                err = self.proc.stderr.read().decode(errors="ignore").strip()
+                if err and not self.error:
+                    self.error = err
+        return {
+            "path": self.out_path,
+            "frames": self.written,
+            "dropped": self.dropped,
+            "duration_s": round(time.monotonic() - self.start_t, 2) if self.start_t else 0.0,
+            "with_audio": self.with_audio,
+            "size_bytes": os.path.getsize(self.out_path) if os.path.exists(self.out_path) else 0,
+            "error": self.error,
+        }
+
+
+class CameraEngine:
+    """Thread-safe IMX989 libcamera controller shared by CLI and HTTP server."""
+
+    def __init__(self, width=4096, height=3072, rotate=90):
+        self.req_w = width
+        self.req_h = height
+        self.rotate = rotate
+
+        self.cfg_lock = threading.Lock()
+        self.ae_enable = True
+        self.exposure_us = 10000
+        self.gain = 1.0
+        self.ev = 0.0
+        self.awb_enable = True
+        self.wb_gains = (1.6, 2.0)
+        self.contrast = 1.12
+        self.saturation = 1.05
+        self.gamma = 2.2
+
+        self.af = ROIAutoFocus(28.0)
+
+        self.cm = None
+        self.cam = None
+        self.allocator = None
+        self.stream = None
+        self.requests = []
+        self.mmaps = {}
+        self.w = width
+        self.h = height
+        self.stride = width * 4
+
+        self.running = False
+        self.worker = None
+
+        self.frame_lock = threading.Lock()
+        self.frame_cond = threading.Condition(self.frame_lock)
+        self.latest_bgra = None
+        self.latest_meta = {}
+        self.frame_seq = 0
+        self.fps = 0.0
+        self._fps_cnt = 0
+        self._fps_t = time.monotonic()
+
+        self.rec_lock = threading.Lock()
+        self.recorder = None
+        self.rec_ds = 1
+
+    def configure_controls(self, **kw):
+        with self.cfg_lock:
+            if "rotate" in kw and kw["rotate"] is not None:
+                self.rotate = int(kw["rotate"]) % 360
+            if "ae_enable" in kw and kw["ae_enable"] is not None:
+                self.ae_enable = bool(kw["ae_enable"])
+            if "exposure_us" in kw and kw["exposure_us"] is not None:
+                self.exposure_us = int(kw["exposure_us"])
+                self.ae_enable = False
+            if "gain" in kw and kw["gain"] is not None:
+                self.gain = float(kw["gain"])
+                self.ae_enable = False
+            if "ev" in kw and kw["ev"] is not None:
+                self.ev = float(kw["ev"])
+            if "awb_enable" in kw and kw["awb_enable"] is not None:
+                self.awb_enable = bool(kw["awb_enable"])
+            if "wb_gains" in kw and kw["wb_gains"] is not None:
+                self.wb_gains = (float(kw["wb_gains"][0]), float(kw["wb_gains"][1]))
+                self.awb_enable = False
+            if "contrast" in kw and kw["contrast"] is not None:
+                self.contrast = float(kw["contrast"])
+            if "saturation" in kw and kw["saturation"] is not None:
+                self.saturation = float(kw["saturation"])
+            if "gamma" in kw and kw["gamma"] is not None:
+                self.gamma = float(kw["gamma"])
+        if "focus_mode" in kw and kw["focus_mode"] is not None:
+            fm = str(kw["focus_mode"]).lower()
+            if fm == "infinity":
+                self.af.set_manual(INFINITY_LENS)
+            elif fm == "macro":
+                self.af.set_manual(MACRO_LENS)
+            elif fm == "manual":
+                lens = kw.get("lens", self.af.get_lens())
+                self.af.set_manual(float(lens))
+            elif fm in ("auto", "tap"):
+                roi = kw.get("roi", (0.5, 0.5))
+                self.af.start_scan(float(roi[0]), float(roi[1]), self.rotate)
+        elif "lens" in kw and kw["lens"] is not None:
+            self.af.set_manual(float(kw["lens"]))
+
+    def start(self):
+        self.cm = lc.CameraManager.singleton()
+        if not self.cm.cameras:
+            raise RuntimeError("No IMX989 camera found")
+        self.cam = self.cm.cameras[0]
+        self.cam.acquire()
+        cfg = self.cam.generate_configuration([lc.StreamRole.Viewfinder])
+        sc = cfg.at(0)
+        sc.size = lc.Size(self.req_w, self.req_h)
+        sc.pixel_format = lc.PixelFormat("XRGB8888")
+        cfg.validate()
+        self.cam.configure(cfg)
+        self.stream = sc.stream
+        self.w = sc.size.width
+        self.h = sc.size.height
+        self.stride = sc.stride
+
+        self.allocator = lc.FrameBufferAllocator(self.cam)
+        if self.allocator.allocate(self.stream) < 0:
+            raise RuntimeError("FrameBufferAllocator failed")
+        self.requests = []
+        self.mmaps = {}
+        for buf in self.allocator.buffers(self.stream):
+            pl = buf.planes[0]
+            self.mmaps[buf] = mmap.mmap(pl.fd, pl.length, mmap.MAP_SHARED, mmap.PROT_READ)
+            r = self.cam.create_request()
+            r.add_buffer(self.stream, buf)
+            self.requests.append(r)
+
+        self.cam.start()
+        for r in self.requests:
+            self._apply(r)
+            self.cam.queue_request(r)
+
+        self.running = True
+        self._fps_t = time.monotonic()
+        self.worker = threading.Thread(target=self._loop, daemon=True)
+        self.worker.start()
+
+    def stop(self):
+        self.stop_video()
+        self.running = False
+        if self.worker and self.worker.is_alive():
+            self.worker.join(timeout=3.0)
+        if self.cam:
+            try:
+                self.cam.stop()
+            except Exception:
+                pass
+        with self.frame_lock:
+            self.latest_bgra = None
+        for mm in self.mmaps.values():
+            try:
+                mm.close()
+            except Exception:
+                pass
+        self.mmaps = {}
+        self.requests = []
+        self.allocator = None
+        self.stream = None
+        if self.cam:
+            try:
+                self.cam.release()
+            except Exception:
+                pass
+            self.cam = None
+
+    def _apply(self, req):
+        req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
+        req.set_control(lc.controls.LensPosition, float(self.af.get_lens()))
+        with self.cfg_lock:
+            ae_en = self.ae_enable
+            exp_us = self.exposure_us
+            gain = self.gain
+            ev = self.ev
+            awb_en = self.awb_enable
+            wb = self.wb_gains
+            con = self.contrast
+            sat = self.saturation
+            gam = self.gamma
+        try:
+            if ae_en:
+                req.set_control(lc.controls.AeEnable, True)
+                req.set_control(lc.controls.ExposureValue, float(ev))
+            else:
+                req.set_control(lc.controls.AeEnable, False)
+                req.set_control(lc.controls.ExposureTime, int(exp_us))
+                req.set_control(lc.controls.AnalogueGain, float(gain))
+        except Exception:
+            pass
+        try:
+            if awb_en:
+                req.set_control(lc.controls.AwbEnable, True)
+            else:
+                req.set_control(lc.controls.AwbEnable, False)
+                req.set_control(lc.controls.ColourGains, [float(wb[0]), float(wb[1])])
+        except Exception:
+            pass
+        try:
+            req.set_control(lc.controls.Contrast, float(con))
+            req.set_control(lc.controls.Saturation, float(sat))
+            req.set_control(lc.controls.Gamma, float(gam))
+        except Exception:
+            pass
+
+    def _loop(self):
+        sel = selectors.DefaultSelector()
+        sel.register(self.cm.event_fd, selectors.EVENT_READ)
+        try:
+            while self.running:
+                if not sel.select(timeout=0.2):
+                    continue
+                for req in self.cm.get_ready_requests():
+                    if not self.running:
+                        break
+                    self._handle(req)
+        finally:
+            sel.close()
+
+    def _handle(self, req):
+        buf = req.buffers[self.stream]
+        mm = self.mmaps[buf]
+        raw = np.frombuffer(mm, dtype=np.uint8, count=self.stride * self.h).reshape(self.h, self.stride)
+        bgra = raw[:, :self.w * 4].reshape(self.h, self.w, 4)
+        md = req.metadata
+        md_lens = md.get(lc.controls.LensPosition, None)
+
+        self.af.step(bgra, md_lens)
+
+        with self.rec_lock:
+            rec = self.recorder
+            ds = self.rec_ds
+        if rec is not None and rec.active:
+            rec.push(bgra[::ds, ::ds, :] if ds > 1 else bgra)
+
+        self._fps_cnt += 1
+        now = time.monotonic()
+        if now - self._fps_t >= 0.5:
+            self.fps = self._fps_cnt / (now - self._fps_t)
+            self._fps_cnt = 0
+            self._fps_t = now
+
+        meta = {
+            "exposure_us": int(md.get(lc.controls.ExposureTime, 0) or 0),
+            "gain": round(float(md.get(lc.controls.AnalogueGain, 1.0) or 1.0), 3),
+            "ct": int(md.get(lc.controls.ColourTemperature, 0) or 0),
+            "colour_gains": [round(float(x), 3) for x in (md.get(lc.controls.ColourGains) or (1.0, 1.0))],
+            "lens": round(float(md_lens if md_lens is not None else self.af.get_lens()), 2),
+        }
+
+        frame_copy = bgra.copy()
+        with self.frame_cond:
+            self.latest_bgra = frame_copy
+            self.latest_meta = meta
+            self.frame_seq += 1
+            self.frame_cond.notify_all()
+
+        req.reuse()
+        self._apply(req)
+        if self.running:
+            self.cam.queue_request(req)
+
+    def wait_frames(self, n=1, timeout=15.0):
+        deadline = time.monotonic() + timeout
+        with self.frame_cond:
+            target = self.frame_seq + n
+            while self.frame_seq < target and self.running:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self.frame_cond.wait(timeout=min(0.2, rem))
+            return self.frame_seq >= target
+
+    def wait_af(self, timeout=8.0):
+        deadline = time.monotonic() + timeout
+        while self.af.is_scanning() and time.monotonic() < deadline and self.running:
+            time.sleep(0.03)
+        # Wait 2 frames for locked lens position to settle cleanly
+        self.wait_frames(3, timeout=2.0)
+
+    def grab_rgb(self, max_w=0):
+        with self.frame_lock:
+            if self.latest_bgra is None:
+                return None, {}
+            bgra = self.latest_bgra.copy()
+            meta = dict(self.latest_meta)
+        rgb = rotate_array(bgra[:, :, 2::-1], self.rotate)
+        if max_w and rgb.shape[1] > max_w:
+            step = max(1, rgb.shape[1] // max_w)
+            rgb = np.ascontiguousarray(rgb[::step, ::step, :])
+        return rgb, meta
+
+    def save_photo(self, out_path=None, quality=97):
+        rgb, meta = self.grab_rgb()
+        if rgb is None:
+            raise RuntimeError("No frame available yet")
+        if out_path == "-":
+            buf = io.BytesIO()
+            Image.fromarray(rgb).save(buf, format="JPEG", quality=quality, subsampling=0 if quality >= 95 else 2)
+            sys.stdout.buffer.write(buf.getvalue())
+            sys.stdout.buffer.flush()
+            return {"path": "-", "width": rgb.shape[1], "height": rgb.shape[0], **meta}
+        if not out_path:
+            out_path = os.path.join(PHOTO_DIR, datetime.now().strftime("CLI_%Y%m%d_%H%M%S.jpg"))
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        Image.fromarray(rgb).save(out_path, quality=quality, subsampling=0 if quality >= 95 else 2)
+        return {
+            "path": os.path.abspath(out_path),
+            "width": int(rgb.shape[1]),
+            "height": int(rgb.shape[0]),
+            "size_bytes": os.path.getsize(out_path),
+            "focus_state": self.af.state,
+            "focus_score": round(self.af.last_score, 4),
+            **meta,
+        }
+
+    def start_video(self, out_path=None, with_audio=True, audio_gain_db=20, crf=22, segment_sec=0):
+        with self.rec_lock:
+            if self.recorder is not None and self.recorder.active:
+                raise RuntimeError("Recording already active")
+            if not out_path:
+                out_path = os.path.join(VIDEO_DIR, datetime.now().strftime("VID_CLI_%Y%m%d_%H%M%S.mp4"))
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            ds = 2 if self.w >= 3840 else 1
+            rec = FFmpegRecorder(
+                self.w // ds, self.h // ds, self.rotate, out_path,
+                with_audio=with_audio, audio_gain_db=audio_gain_db,
+                crf=crf, segment_sec=segment_sec,
+            )
+            rec.start()
+            self.rec_ds = ds
+            self.recorder = rec
+            return {
+                "recording": True,
+                "path": os.path.abspath(out_path),
+                "width": rec.in_h if self.rotate in (90, 270) else rec.in_w,
+                "height": rec.in_w if self.rotate in (90, 270) else rec.in_h,
+                "with_audio": rec.with_audio,
+            }
+
+    def stop_video(self):
+        with self.rec_lock:
+            rec = self.recorder
+            self.recorder = None
+        if rec is None:
+            return {"recording": False}
+        res = rec.stop()
+        res["recording"] = False
+        return res
+
+    def status(self):
+        with self.frame_lock:
+            meta = dict(self.latest_meta)
+            seq = self.frame_seq
+        with self.cfg_lock:
+            cfg = {
+                "ae_enable": self.ae_enable,
+                "exposure_us": self.exposure_us,
+                "gain": self.gain,
+                "ev": self.ev,
+                "awb_enable": self.awb_enable,
+                "wb_gains": list(self.wb_gains),
+                "contrast": self.contrast,
+                "saturation": self.saturation,
+                "gamma": self.gamma,
+                "rotate": self.rotate,
+            }
+        with self.rec_lock:
+            rec = self.recorder
+            rec_info = {
+                "active": bool(rec and rec.active),
+                "path": rec.out_path if rec else None,
+                "frames": rec.written if rec else 0,
+                "dropped": rec.dropped if rec else 0,
+                "elapsed_s": round(time.monotonic() - rec.start_t, 1) if (rec and rec.active) else 0.0,
+            }
+        return {
+            "sensor": "imx989",
+            "stream_width": self.w,
+            "stream_height": self.h,
+            "fps": round(self.fps, 1),
+            "frame_seq": seq,
+            "focus": {"state": self.af.state, "target_lens": self.af.get_lens()},
+            "config": cfg,
+            "metadata": meta,
+            "recording": rec_info,
+        }
+
+
+def make_http_handler(engine):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            if n <= 0:
+                return {}
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query)
+            if u.path == "/status":
+                return self._send_json(engine.status())
+            if u.path == "/frame.jpg":
+                q = int(qs.get("q", ["85"])[0])
+                max_w = int(qs.get("max_w", ["0"])[0])
+                rgb, _ = engine.grab_rgb(max_w=max_w)
+                if rgb is None:
+                    return self._send_json({"error": "no frame yet"}, 503)
+                buf = io.BytesIO()
+                Image.fromarray(rgb).save(buf, format="JPEG", quality=q)
+                data = buf.getvalue()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if u.path == "/mjpeg":
+                q = int(qs.get("q", ["75"])[0])
+                max_w = int(qs.get("max_w", ["960"])[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while engine.running:
+                        if engine.frame_seq == last_seq:
+                            time.sleep(0.015)
+                            continue
+                        last_seq = engine.frame_seq
+                        rgb, _ = engine.grab_rgb(max_w=max_w)
+                        if rgb is None:
+                            continue
+                        buf = io.BytesIO()
+                        Image.fromarray(rgb).save(buf, format="JPEG", quality=q)
+                        jpg = buf.getvalue()
+                        self.wfile.write(
+                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            + str(len(jpg)).encode()
+                            + b"\r\n\r\n" + jpg + b"\r\n"
+                        )
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            return self._send_json({
+                "endpoints": [
+                    "GET /status",
+                    "GET /frame.jpg?q=85&max_w=1280",
+                    "GET /mjpeg?q=75&max_w=960",
+                    "POST /config",
+                    "POST /focus",
+                    "POST /photo",
+                    "POST /video/start",
+                    "POST /video/stop",
+                ]
+            })
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            try:
+                body = self._read_json()
+                if u.path == "/config":
+                    engine.configure_controls(**body)
+                    return self._send_json({"ok": True, "status": engine.status()})
+                if u.path == "/focus":
+                    mode = str(body.get("mode", "auto")).lower()
+                    if mode in ("auto", "tap"):
+                        u_pt = float(body.get("u", 0.5))
+                        v_pt = float(body.get("v", 0.5))
+                        engine.af.start_scan(u_pt, v_pt, engine.rotate)
+                        if body.get("wait", False):
+                            engine.wait_af()
+                    elif mode == "infinity":
+                        engine.af.set_manual(INFINITY_LENS)
+                    elif mode == "macro":
+                        engine.af.set_manual(MACRO_LENS)
+                    elif mode == "manual":
+                        engine.af.set_manual(float(body.get("lens", 28.0)))
+                    return self._send_json({"ok": True, "focus": {"state": engine.af.state, "lens": engine.af.get_lens()}})
+                if u.path == "/photo":
+                    if body.get("autofocus", False):
+                        engine.af.start_scan(float(body.get("u", 0.5)), float(body.get("v", 0.5)), engine.rotate)
+                        engine.wait_af()
+                    res = engine.save_photo(body.get("output"), quality=int(body.get("quality", 97)))
+                    return self._send_json({"ok": True, **res})
+                if u.path == "/video/start":
+                    res = engine.start_video(
+                        out_path=body.get("output"),
+                        with_audio=bool(body.get("audio", True)),
+                        audio_gain_db=int(body.get("audio_gain", 20)),
+                        crf=int(body.get("crf", 22)),
+                        segment_sec=int(body.get("segment", 0)),
+                    )
+                    return self._send_json({"ok": True, **res})
+                if u.path == "/video/stop":
+                    res = engine.stop_video()
+                    return self._send_json({"ok": True, **res})
+                return self._send_json({"error": "unknown endpoint"}, 404)
+            except Exception as e:
+                return self._send_json({"ok": False, "error": str(e)}, 400)
+
+    return Handler
+
+
+def add_common_camera_args(p, default_size="4096x3072"):
+    p.add_argument("--size", type=parse_size, default=parse_size(default_size), help=f"Stream WxH (default {default_size})")
+    p.add_argument("--rotate", type=int, default=90, choices=[0, 90, 180, 270], help="Output rotation degrees (default 90)")
+    p.add_argument("--exposure", type=int, default=None, help="Manual shutter exposure in microseconds (e.g. 10000 = 10ms)")
+    p.add_argument("--gain", type=float, default=None, help="Manual analogue gain 1.0..64.0 (ISO 100..6400)")
+    p.add_argument("--ev", type=float, default=0.0, help="Auto-exposure EV compensation -2.0..+2.0")
+    p.add_argument("--wb-gains", type=parse_pair, default=None, help="Manual white balance R,B gains (e.g. 1.6,2.1)")
+    p.add_argument("--focus", choices=["auto", "manual", "infinity", "macro"], default="auto", help="Focus mode (default auto)")
+    p.add_argument("--lens", type=float, default=None, help="Manual lens position 0..100 (implies --focus manual)")
+    p.add_argument("--roi", type=parse_pair, default=(0.5, 0.5), help="AF ROI normalized u,v (default 0.5,0.5)")
+    p.add_argument("--contrast", type=float, default=1.12)
+    p.add_argument("--saturation", type=float, default=1.05)
+    p.add_argument("--gamma", type=float, default=2.2)
+
+
+def apply_cli_controls(engine, args):
+    manual_ae = (args.exposure is not None) or (args.gain is not None)
+    engine.configure_controls(
+        rotate=args.rotate,
+        ae_enable=not manual_ae,
+        exposure_us=args.exposure,
+        gain=args.gain,
+        ev=args.ev,
+        awb_enable=(args.wb_gains is None),
+        wb_gains=args.wb_gains,
+        contrast=args.contrast,
+        saturation=args.saturation,
+        gamma=args.gamma,
+    )
+    if args.lens is not None:
+        engine.af.set_manual(args.lens)
+    elif args.focus == "infinity":
+        engine.af.set_manual(INFINITY_LENS)
+    elif args.focus == "macro":
+        engine.af.set_manual(MACRO_LENS)
+    elif args.focus == "manual":
+        engine.af.set_manual(28.0)
+
+
+def cmd_photo(args):
+    w, h = args.size
+    engine = CameraEngine(w, h, args.rotate)
+    engine.start()
+    try:
+        apply_cli_controls(engine, args)
+        warmup = args.warmup if args.warmup is not None else (6 if (args.exposure or args.gain) else 12)
+        engine.wait_frames(warmup, timeout=10.0)
+
+        if args.focus == "auto" and args.lens is None:
+            engine.af.start_scan(args.roi[0], args.roi[1], args.rotate)
+            engine.wait_af(timeout=8.0)
+
+        results = []
+        for i in range(args.count):
+            t0 = time.monotonic()
+            if i > 0 and args.refocus_each and args.focus == "auto" and args.lens is None:
+                engine.af.start_scan(args.roi[0], args.roi[1], args.rotate)
+                engine.wait_af(timeout=8.0)
+            out_p = args.output
+            if out_p and out_p != "-" and args.count > 1:
+                if "{i}" in out_p:
+                    out_p = out_p.format(i=f"{i+1:04d}")
+                else:
+                    base, ext = os.path.splitext(out_p)
+                    out_p = f"{base}_{i+1:04d}{ext or '.jpg'}"
+            res = engine.save_photo(out_p, quality=args.quality)
+            results.append(res)
+            if args.json:
+                if args.count == 1:
+                    print(json.dumps(res, ensure_ascii=False))
+                else:
+                    print(json.dumps(res, ensure_ascii=False), flush=True)
+            elif out_p != "-":
+                mb = res.get("size_bytes", 0) / (1024 * 1024)
+                print(
+                    f"Saved {res['path']} ({res['width']}x{res['height']}, {mb:.2f} MB) | "
+                    f"exp={res['exposure_us']}us gain={res['gain']}x lens={res['lens']} ct={res['ct']}K"
+                )
+            if i + 1 < args.count and args.interval > 0:
+                rem = args.interval - (time.monotonic() - t0)
+                if rem > 0:
+                    time.sleep(rem)
+    finally:
+        engine.stop()
+
+
+def cmd_video(args):
+    w, h = args.size
+    engine = CameraEngine(w, h, args.rotate)
+    stop_flag = threading.Event()
+
+    def _on_sig(signum, frame):
+        stop_flag.set()
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    engine.start()
+    try:
+        apply_cli_controls(engine, args)
+        engine.wait_frames(8, timeout=10.0)
+        if args.focus == "auto" and args.lens is None:
+            engine.af.start_scan(args.roi[0], args.roi[1], args.rotate)
+            engine.wait_af(timeout=8.0)
+
+        info = engine.start_video(
+            out_path=args.output,
+            with_audio=not args.no_audio,
+            audio_gain_db=args.audio_gain,
+            crf=args.crf,
+            segment_sec=args.segment,
+        )
+        if not args.json:
+            print(
+                f"Recording {info['width']}x{info['height']} -> {info['path']} "
+                f"(audio={info['with_audio']}, duration={'until Ctrl-C' if args.duration <= 0 else f'{args.duration}s'})",
+                flush=True,
+            )
+
+        t0 = time.monotonic()
+        while not stop_flag.is_set():
+            if args.duration > 0 and (time.monotonic() - t0) >= args.duration:
+                break
+            time.sleep(0.1)
+
+        res = engine.stop_video()
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            mb = res.get("size_bytes", 0) / (1024 * 1024)
+            print(f"Finished {res['path']} ({mb:.2f} MB, {res['frames']} frames, dropped={res['dropped']}, {res['duration_s']}s)")
+    finally:
+        engine.stop()
+
+
+def cmd_serve(args):
+    w, h = args.size
+    engine = CameraEngine(w, h, args.rotate)
+    engine.start()
+    apply_cli_controls(engine, args)
+    engine.wait_frames(8, timeout=10.0)
+    if args.focus == "auto" and args.lens is None:
+        engine.af.start_scan(args.roi[0], args.roi[1], args.rotate)
+
+    srv = ThreadingHTTPServer((args.host, args.port), make_http_handler(engine))
+
+    def _on_sig(signum, frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    print(
+        f"thor-cam HTTP control server listening on http://{args.host}:{args.port} "
+        f"(IMX989 {engine.w}x{engine.h}, rotate={engine.rotate})",
+        flush=True,
+    )
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+        engine.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="thor-cam",
+        description="Xiaomi 12S Ultra Sony IMX989 CLI & HTTP automation camera tool",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_photo = sub.add_parser("photo", help="Capture single or burst/time-lapse JPEG photos")
+    add_common_camera_args(p_photo, default_size="4096x3072")
+    p_photo.add_argument("-o", "--output", default=None, help="Output JPEG path (or '-' for stdout)")
+    p_photo.add_argument("--quality", type=int, default=97, help="JPEG quality 1..100 (default 97)")
+    p_photo.add_argument("--warmup", type=int, default=None, help="Warmup frames before capture")
+    p_photo.add_argument("--count", type=int, default=1, help="Number of photos to capture (time-lapse/burst)")
+    p_photo.add_argument("--interval", type=float, default=0.0, help="Seconds between shots when --count > 1")
+    p_photo.add_argument("--refocus-each", action="store_true", help="Re-run AF before every shot")
+    p_photo.add_argument("--json", action="store_true", help="Emit JSON metadata to stdout")
+    p_photo.set_defaults(func=cmd_photo)
+
+    p_video = sub.add_parser("video", help="Record H.264 + AAC MP4 video (supports segmentation)")
+    add_common_camera_args(p_video, default_size="1920x1080")
+    p_video.add_argument("-o", "--output", default=None, help="Output MP4 path")
+    p_video.add_argument("-d", "--duration", type=float, default=10.0, help="Seconds to record (0 = until SIGINT/SIGTERM)")
+    p_video.add_argument("--segment", type=int, default=0, help="Auto-split MP4 every N seconds (great for meteor watch)")
+    p_video.add_argument("--crf", type=int, default=22, help="H.264 CRF quality (lower=better, default 22)")
+    p_video.add_argument("--no-audio", action="store_true", help="Disable microphone audio")
+    p_video.add_argument("--audio-gain", type=int, default=20, help="Mic boost in dB (default 20)")
+    p_video.add_argument("--json", action="store_true", help="Emit JSON summary to stdout")
+    p_video.set_defaults(func=cmd_video)
+
+    p_serve = sub.add_parser("serve", help="Run HTTP/JSON control daemon for AI/CV/automation")
+    add_common_camera_args(p_serve, default_size="1920x1440")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1; 0.0.0.0 for LAN)")
+    p_serve.add_argument("--port", type=int, default=8765, help="HTTP port (default 8765)")
+    p_serve.set_defaults(func=cmd_serve)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

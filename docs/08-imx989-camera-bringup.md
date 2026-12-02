@@ -1,0 +1,78 @@
+# Sony IMX989 一英寸大底主摄像头点亮记录（Xiaomi 12S Ultra / thor）
+
+> 本文记录在 Xiaomi 12S Ultra（`thor`，SM8475）原生主线 Linux `7.2.10-thor+` + Ubuntu 26.04 LTS 上，从零完成 **Sony IMX989（1 英寸 50.3 MP，3-trio MIPI C-PHY @ 2.947 Gsym/s）**、**AK7316 对焦马达**、**P24C128F 校准 EEPROM**、**PM8008I + PM8010J 双相机 PMIC**、**CAMSS/CSIPHY v2.1.3**、以及 **Adreno 730 OpenGL ES 3.2 硬件加速 libcamera Software ISP + 对比度自动对焦 + 桌面相机应用** 全链路点亮的完整硬件逆向与排坑过程。
+
+---
+
+## 1. 硬件拓扑逆向（Vendor DTB + CamX Sensormodule + Sensor `.so`）
+
+从厂商 `thor.dtb`（`handoff/src/fdt/thor.dtb`）与手机 `super` 分区 `vendor_a`（`com.qti.sensormodule.thor_semco_imx989_wide.bin`、`com.qti.sensor.thor_semco_imx989_wide.so`）提取出完整板级参数：
+
+| 子系统 | 硬件参数 | 来源验证 |
+| --- | --- | --- |
+| 图像传感器 | **Sony IMX989**（Semco 模组，Model ID `0x0989` @ reg `0x0016`，实测硅片版本 `rev 0x10`） | `sensormodule.bin` + 实机 I2C 探测 |
+| 控制总线 | **CCI0 Master 1**（`&cci0_i2c1`），7-bit 从机地址 `0x10`（8-bit `0x20`） | `thor.dtb` `qcom,cam-sensor0` |
+| 主时钟 MCLK | `CAM_CC_MCLK2_CLK`（`TLMM 102`），**19.2 MHz** | `thor.dtb` `clocks = <camcc 80>` |
+| 复位引脚 | `TLMM 126`（`GPIO_ACTIVE_LOW`） | `qcom,cam-sensor0` `gpio-reset` |
+| **MIPI 路由切换** | **`TLMM 180`（`CAM_MIPISEL0`）低电平 = 直连 SoC CSIPHY1**（高电平为外部 ISPv3 通道） | `cam_sensor_util.c` `POWER_CFG_VAL_TYPE_EX` (`0x2000`) 分析 |
+| MIPI CSI-2 接口 | **CSIPHY1**（`port@1`），**3-trio MIPI C-PHY**，OP_PLL `19.2 / 2 * 307 = 2947.2 Msym/s`（V4L2 `link_freq = 1473.6 MHz`） | `qcom,cam-sensor0` `csiphy-sd-index = 1` + 模式 PLL 寄存器 |
+| 对焦马达（VCM） | **Asahi Kasei AK7316** @ `&cci0_i2c1 0x0c`（与 AK7314 寄存器完全兼容：10-bit `<< 6` @ `0x00`，模式 `0x02`：`0x00` 激活 / `0x40` 待机） | `thor_semco_imx989_ak7316_wide_actuator` |
+| 模组 EEPROM | **Puya P24C128F**（16 KB 只读）@ `&cci0_i2c1 0x50` | `thor_semco_imx989_p24c128f_wide_eeprom` |
+| 相机电源树（6 路） | 1. `vaf`: `pm8010j_l6` (3.104 V, RPMh `ldoj6`)<br>2. `vois`: `camera_wide_ois_vaf_ldo` (`TLMM 183`, 3.104 V)<br>3. `vana`: `camera_wide_avdd_ldo` (`TLMM 171`, 2.800 V)<br>4. `vcustom1`: `pm8010j_l4` (1.800 V, RPMh `ldoj4`)<br>5. `vio`: `pm8008i_l4` (1.800 V, `&i2c5 0x08/0x09`, 兼 CCI0 上拉)<br>6. `vdig`: `pm8010j_l1` (1.152 V, RPMh `ldoj1`) | `thor.dtb` + `thor-cmd-db.txt` + `powerSetting` |
+| 模拟增益公式 | Sony 14-bit 反比增益：`gain = 16384 / (16384 - code)`，`code ∈ [0..16128]`（1x ~ 64x），黑电平 `64`（10-bit `0x40`） | 反汇编 `com.qti.sensor.thor_semco_imx989_wide.so` |
+| 拜耳阵列序 | 厂商 `streamOn` 写 `0x0101 = 0x03`（HFLIP+VFLIP），输出 **`BGGR`（`SBGGR10_1X10`）** | 实机 8 色条像素级逐条验证 |
+
+---
+
+## 2. 攻克的 6 个关键底层坑
+
+1. **CSIPHY v2.1.3 缺失 >2.5 Gsym/s 速率表**：
+   - 原 `linux-diting` 的 `data_rate_regs_sm8450_cphy[]` 最高仅覆盖 `5700 Mbps`（2.5 Gsym/s），而 IMX989 C-PHY 运行在 `2947.2 Msym/s`（`6719.6 Mbps`）。
+   - 补丁 [camss-sm8450-cphy-3gsps.patch](../output/patches/camss-sm8450-cphy-3gsps.patch) 补齐 `6840 Mbps`（3.0 GSpS：`0x0270=0x01, 0x0274=0x00, 0x0278=0x17`）与 `7980 Mbps`（3.5 GSpS）速率表，C-PHY 一次锁定零错帧。
+2. **PM8008I 无中断线 & 压差约束冲突**：
+   - `thor` 上 `pm8008i@8` 未接中断引脚，主线 `qcom-pm8008.c` 直接调用 `devm_regmap_add_irq_chip_fwnode(..., 0, ...)` 会以 `-EINVAL` 失败；
+   - 且主线 `qcom-pm8008-regulator.c` 将 LDO3/4 `min_dropout_uV` 硬编码为 `300 mV`，而 `thor` 上 `vdd-l3-l4` 接 `vreg_s1c_1p86`（上限 `2.024 V < 1.8 + 0.3 V`），会导致 LDO4 1.8 V 使能失败。
+   - 补丁 [pm8008-noirq-and-dropout.patch](../output/patches/pm8008-noirq-and-dropout.patch) 在 `!client->irq` 时直接注册 `pm8008-regulator` 子设备，并将 LDO3/4 压差对齐厂商 DT 的 `56 mV`（`1.856 V <= 1.880 V`）。
+3. **MIPI 路由开关 `TLMM 180` (`CAM_MIPISEL0`)**：
+   - CamX `powerUpSequence` 中 `CUSTOM_GPIO1` 出现 `0x2001` 与 `0x0` 两项；源码分析确认 `0x2000` 为 `POWER_CFG_VAL_TYPE_EX`（仅用于外挂 ISPv3），直连 SoC 路径须驱动 `TLMM 180 = 0`（低电平）。
+4. **IMX989 4 路并行像素管线与 VFE 时钟上限**：
+   - IMX989 内部 4 路并行等效像素时钟达 `4.39 GHz`，直接上报 `V4L2_CID_PIXEL_RATE` 会触发 CAMSS VFE `Pixel clock is too high for VFE`；将 `(hts, pixel_rate)` 等比除以 2（`hts = 7216`, `pixel_rate = 2195.2 MHz`）保持行周期与 30.00 fps 帧率精确不变，同时使 VFE RDI 时钟需求落入安全区间。
+5. **内置 `=y` 驱动早于 rootfs 挂载导致的固件 `-ENOENT`**：
+   - `thor` 采用全内置 `=y` 无模块架构，`imx989` 在开机 `t=0.8s` 即完成探测；驱动改为在 `probe()` 阶段仅校验芯片 ID `0x0989` 与版本号 `rev 0x10`，在首次 `enable_streams()` 时延迟加载并缓存 `imx989-wide.camregs`，实现开机零干预自动就绪。
+6. **libcamera `DmaBufAllocator` 优先占用 32 MB 小 CMA 堆导致帧分配失败**：
+   - 启用 `CONFIG_DMABUF_HEAPS_CMA=y` 会暴露 `/dev/dma_heap/reserved`（32 MB），`libcamera` 优先于 `/dev/dma_heap/system` 打开它导致第 3 帧 `ENOMEM`。关闭 `CONFIG_DMABUF_HEAPS_CMA`、仅保留 `CONFIG_DMABUF_HEAPS_SYSTEM=y` + `CONFIG_UDMABUF=y` 后彻底解决。
+
+---
+
+## 3. 产出文件索引
+
+- **内核驱动与补丁**：
+  - [output/imx989.c](../output/imx989.c)（Sony IMX989 V4L2 传感器驱动）
+  - [output/patches/imx989-kconfig-makefile.patch](../output/patches/imx989-kconfig-makefile.patch)
+  - [output/patches/camss-sm8450-cphy-3gsps.patch](../output/patches/camss-sm8450-cphy-3gsps.patch)
+  - [output/patches/pm8008-noirq-and-dropout.patch](../output/patches/pm8008-noirq-and-dropout.patch)
+  - [output/patches/ak7375-add-ak7316.patch](../output/patches/ak7375-add-ak7316.patch)
+  - [output/sm8475-xiaomi-thor.dts](../output/sm8475-xiaomi-thor.dts) & [output/thor-full.config](../output/thor-full.config)
+- **固件提取脚本**（不提交厂商二进制，本地一键从 `vendor_a` 生成）：
+  - [scripts/extract-imx989-camregs.py](../scripts/extract-imx989-camregs.py) -> `/lib/firmware/qcom/sm8475/xiaomi/thor/imx989-wide.camregs`
+- **libcamera 0.7.0 补丁（手机本机编译签名 `.deb`：`0.7.0-1ubuntu2thor1`）**：
+  - [output/patches/0002-libcamera-software_isp-Add-focus-control.patch](../output/patches/0002-libcamera-software_isp-Add-focus-control.patch)
+  - [output/patches/0003-ipa-libipa-Add-Sony-IMX989-sensor-helper-and-prop.patch](../output/patches/0003-ipa-libipa-Add-Sony-IMX989-sensor-helper-and-prop.patch)
+  - [output/patches/0004-software_isp-Contrast-detection-autofocus.patch](../output/patches/0004-software_isp-Contrast-detection-autofocus.patch)
+- **手机端用户态配置与桌面应用**：
+  - [phone-overlay/usr/share/libcamera/ipa/simple/imx989.yaml](../phone-overlay/usr/share/libcamera/ipa/simple/imx989.yaml)
+  - [phone-overlay/etc/udev/rules.d/60-thor-camera.rules](../phone-overlay/etc/udev/rules.d/60-thor-camera.rules)
+  - [phone-overlay/usr/local/bin/thor-camera-ui](../phone-overlay/usr/local/bin/thor-camera-ui) & [phone-overlay/home/ubuntu/Desktop/Camera.desktop](../phone-overlay/home/ubuntu/Desktop/Camera.desktop)
+
+---
+
+## 4. 实机验证结果
+
+- **I2C / 设备探测**：`imx989 1-0010`（Model `0x0989`, `rev 0x10`）、`ak7375 1-000c`（`focus_absolute 0..1023`）、`at24 1-0050`（16 KB EEPROM）、`pm8008i` 7 路 LDO、`pm8010j` 7 路 LDO 全部零报错自动探测。
+- **RAW10 裸流采集**：`4096×3072`、`4096×2304`、`1920×1080`、`1280×720` 四档全通；8 色条精确匹配 `BGGR`（`0.0 / 1023.0` 零错比特）；模拟增益 `1x / 16x / 64x` 暗噪声标准差 `0.50 → 0.96 → 2.44`。
+- **libcamera + Adreno 730 GPU 软 ISP + 自动对焦**：
+  - `cam -l` 零警告识别 `Internal back camera (/base/soc@0/cci@ac15000/i2c-bus@1/camera@10)`；
+  - `IPASoft: Exposure 8-10024, gain 1-64`，自动启用 **Mesa 26.0.8 OpenGL ES 3.2（Adreno 730 EGL）** 去拜耳；
+  - `1920×1440` 稳定 **30.00 fps**，`4096×3072`（12.6 MP）最高 **30.00 fps**；
+  - 暴露完整 `AfMode`（`Manual / Auto / Continuous`）、`AfTrigger` 与 `LensPosition [0..100]` 控制；
+  - 桌面提供 **相机**（`thor-camera-ui`）触屏应用，支持实时取景、点击对焦/手动对焦滑块、旋转切换、分辨率切换与一键拍照保存到 `~/Pictures/DCIM/`。

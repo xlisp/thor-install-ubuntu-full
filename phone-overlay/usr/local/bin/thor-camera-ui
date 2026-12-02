@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Xiaomi 12S Ultra (thor) IMX989 1-Inch Camera UI (GTK3 + libcamera).
+
+Features:
+- Adreno 730 GPU-accelerated libcamera Software ISP (30 fps)
+- Contrast Autofocus (Continuous / Tap-to-Focus) + Manual AK7316 focus slider
+- Quick resolution toggle (1920x1440 fast preview / 4096x3072 12.6MP photo)
+- Upright rotation toggle (default 90 deg CW for portrait handset hold)
+- One-tap JPEG photo capture into ~/Pictures/DCIM/
+"""
+import mmap
+import os
+import selectors
+import subprocess
+import threading
+import time
+from datetime import datetime
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+import cairo
+import numpy as np
+from PIL import Image
+import libcamera as lc
+
+DCIM_DIR = os.path.expanduser("~/Pictures/DCIM")
+os.makedirs(DCIM_DIR, exist_ok=True)
+
+MODES = [
+    ("预览 1920×1440 (30fps)", 1920, 1440),
+    ("高清 4096×3072 (12.6MP)", 4096, 3072),
+    ("宽屏 1920×1080 (16:9)", 1920, 1080),
+]
+
+
+class ThorCameraApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="相机 · Sony IMX989 1英寸")
+        self.set_default_size(720, 1280)
+        self.connect("destroy", self.on_destroy)
+
+        # Camera state
+        self.cm = None
+        self.cam = None
+        self.allocator = None
+        self.stream = None
+        self.requests = []
+        self.mmaps = {}
+        self.running = False
+        self.worker = None
+        self.mode_idx = 0
+        self.rotate_deg = 90  # Default upright for Xiaomi 12S Ultra portrait hold
+        self.af_manual = False
+        self.manual_lens_pos = 35.0
+        self.pending_af_trigger = False
+        self.pending_capture = False
+        self.pending_controls = {}
+        self.ctrl_lock = threading.Lock()
+
+        # Frame state
+        self.frame_lock = threading.Lock()
+        self.latest_rgb = None
+        self.latest_meta = {}
+        self.last_fps_t = time.monotonic()
+        self.fps_cnt = 0
+        self.fps = 0.0
+        self.flash_until = 0.0
+        self.last_saved = None
+
+        self._build_ui()
+        GLib.idle_add(self.start_camera)
+
+    def _build_ui(self):
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            window { background-color: #111114; color: #f0f0f5; }
+            button {
+                font-size: 15px; font-weight: 600;
+                padding: 10px 14px; border-radius: 10px;
+                background-image: none; background-color: #26262e; color: #ffffff;
+                border: 1px solid #3a3a46;
+            }
+            button:active { background-color: #3f3f4e; }
+            button.shutter {
+                background-color: #e53935; border: 2px solid #ffffff;
+                border-radius: 32px; font-size: 18px; min-height: 58px; min-width: 150px;
+            }
+            button.shutter:active { background-color: #b71c1c; }
+            label.status { font-size: 13px; color: #d0d0dc; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root.set_border_width(8)
+        self.add(root)
+
+        # Top bar: mode + rotate + gallery
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.mode_btn = Gtk.Button(label=MODES[self.mode_idx][0])
+        self.mode_btn.connect("clicked", self.on_cycle_mode)
+        top.pack_start(self.mode_btn, True, True, 0)
+
+        self.rot_btn = Gtk.Button(label=f"旋转 {self.rotate_deg}°")
+        self.rot_btn.connect("clicked", self.on_cycle_rotate)
+        top.pack_start(self.rot_btn, False, False, 0)
+
+        gal_btn = Gtk.Button(label="相册")
+        gal_btn.connect("clicked", self.on_open_gallery)
+        top.pack_end(gal_btn, False, False, 0)
+        root.pack_start(top, False, False, 0)
+
+        # Status line
+        self.status_lbl = Gtk.Label(label="正在启动 IMX989 主摄...")
+        self.status_lbl.get_style_context().add_class("status")
+        self.status_lbl.set_xalign(0.0)
+        root.pack_start(self.status_lbl, False, False, 0)
+
+        # Viewfinder canvas (tap to trigger AF)
+        self.darea = Gtk.DrawingArea()
+        self.darea.set_hexpand(True)
+        self.darea.set_vexpand(True)
+        self.darea.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.darea.connect("draw", self.on_draw)
+        self.darea.connect("button-press-event", self.on_tap_viewfinder)
+        root.pack_start(self.darea, True, True, 0)
+
+        # Focus controls row
+        focus_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.af_btn = Gtk.Button(label="AF: 连续自动")
+        self.af_btn.connect("clicked", self.on_toggle_af)
+        focus_row.pack_start(self.af_btn, False, False, 0)
+
+        self.focus_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.focus_scale.set_value(self.manual_lens_pos)
+        self.focus_scale.set_sensitive(False)
+        self.focus_scale.connect("value-changed", self.on_focus_slider)
+        focus_row.pack_start(self.focus_scale, True, True, 0)
+        root.pack_start(focus_row, False, False, 0)
+
+        # Shutter row
+        bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        bottom.set_halign(Gtk.Align.CENTER)
+        self.trig_btn = Gtk.Button(label="🎯 对焦")
+        self.trig_btn.connect("clicked", lambda *_: self.trigger_af())
+        bottom.pack_start(self.trig_btn, False, False, 0)
+
+        self.shutter_btn = Gtk.Button(label="📸 拍照")
+        self.shutter_btn.get_style_context().add_class("shutter")
+        self.shutter_btn.connect("clicked", self.on_shutter)
+        bottom.pack_start(self.shutter_btn, False, False, 0)
+        root.pack_start(bottom, False, False, 0)
+
+    def _set_status(self, text):
+        GLib.idle_add(self.status_lbl.set_text, text)
+
+    def start_camera(self):
+        self.stop_camera()
+        label, width, height = MODES[self.mode_idx]
+        self._set_status(f"正在打开 IMX989 ({width}×{height})...")
+        try:
+            self.cm = lc.CameraManager.singleton()
+            if not self.cm.cameras:
+                self._set_status("未检测到 IMX989 相机设备")
+                return False
+            self.cam = self.cm.cameras[0]
+            self.cam.acquire()
+
+            cfg = self.cam.generate_configuration([lc.StreamRole.Viewfinder])
+            sc = cfg.at(0)
+            sc.size = lc.Size(width, height)
+            sc.pixel_format = lc.PixelFormat("XRGB8888")
+            cfg.validate()
+            self.cam.configure(cfg)
+            self.stream = cfg.at(0).stream
+            self.actual_w = cfg.at(0).size.width
+            self.actual_h = cfg.at(0).size.height
+            self.actual_stride = cfg.at(0).stride
+
+            self.allocator = lc.FrameBufferAllocator(self.cam)
+            ret = self.allocator.allocate(self.stream)
+            if ret < 0:
+                raise RuntimeError(f"FrameBufferAllocator failed: {ret}")
+
+            self.requests = []
+            self.mmaps = {}
+            for buf in self.allocator.buffers(self.stream):
+                plane = buf.planes[0]
+                mm = mmap.mmap(plane.fd, plane.length, mmap.MAP_SHARED, mmap.PROT_READ)
+                self.mmaps[buf] = mm
+                req = self.cam.create_request()
+                req.add_buffer(self.stream, buf)
+                self.requests.append(req)
+
+            self.cam.start()
+            for req in self.requests:
+                self._apply_controls(req)
+                self.cam.queue_request(req)
+
+            self.running = True
+            self.fps_cnt = 0
+            self.last_fps_t = time.monotonic()
+            self.worker = threading.Thread(target=self._loop, daemon=True)
+            self.worker.start()
+            self._set_status(f"IMX989 就绪 · {self.actual_w}×{self.actual_h}")
+        except Exception as e:
+            self._set_status(f"相机启动失败: {e}")
+            self.stop_camera()
+        return False
+
+    def stop_camera(self):
+        self.running = False
+        if self.worker and self.worker.is_alive():
+            self.worker.join(timeout=2.0)
+        self.worker = None
+        if self.cam:
+            try:
+                self.cam.stop()
+            except Exception:
+                pass
+        for mm in self.mmaps.values():
+            try:
+                mm.close()
+            except Exception:
+                pass
+        self.mmaps = {}
+        self.requests = []
+        if self.allocator and self.stream:
+            try:
+                self.allocator.free(self.stream)
+            except Exception:
+                pass
+        self.allocator = None
+        self.stream = None
+        if self.cam:
+            try:
+                self.cam.release()
+            except Exception:
+                pass
+            self.cam = None
+
+    def _apply_controls(self, req):
+        with self.ctrl_lock:
+            if self.af_manual:
+                req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
+                req.set_control(lc.controls.LensPosition, float(self.manual_lens_pos))
+            else:
+                req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Continuous)
+                if self.pending_af_trigger:
+                    req.set_control(lc.controls.AfTrigger, lc.controls.AfTriggerEnum.Start)
+                    self.pending_af_trigger = False
+
+    def _loop(self):
+        sel = selectors.DefaultSelector()
+        sel.register(self.cm.event_fd, selectors.EVENT_READ)
+        try:
+            while self.running:
+                events = sel.select(timeout=0.2)
+                if not events:
+                    continue
+                for req in self.cm.get_ready_requests():
+                    if not self.running:
+                        break
+                    self._handle_request(req)
+        finally:
+            sel.close()
+
+    def _handle_request(self, req):
+        buf = req.buffers[self.stream]
+        mm = self.mmaps[buf]
+        w, h, stride = self.actual_w, self.actual_h, self.actual_stride
+        raw = np.frombuffer(mm, dtype=np.uint8, count=stride * h).reshape(h, stride)
+        # XRGB8888 in little-endian memory is [B, G, R, X]
+        bgra = raw[:, :w * 4].reshape(h, w, 4)
+
+        # Save full-res photo if requested
+        if self.pending_capture:
+            self.pending_capture = False
+            rgb_full = bgra[:, :, 2::-1].copy()
+            if self.rotate_deg == 90:
+                rgb_full = np.rot90(rgb_full, -1)
+            elif self.rotate_deg == 180:
+                rgb_full = np.rot90(rgb_full, 2)
+            elif self.rotate_deg == 270:
+                rgb_full = np.rot90(rgb_full, 1)
+            fname = os.path.join(DCIM_DIR, datetime.now().strftime("IMG_%Y%m%d_%H%M%S.jpg"))
+            threading.Thread(target=self._save_jpeg, args=(rgb_full, fname), daemon=True).start()
+            self.flash_until = time.monotonic() + 0.15
+
+        # Downsample cleanly for fast Cairo preview redraw
+        step = max(1, w // 960)
+        small = np.ascontiguousarray(bgra[::step, ::step, :])
+        if self.rotate_deg == 90:
+            small = np.ascontiguousarray(np.rot90(small, -1))
+        elif self.rotate_deg == 180:
+            small = np.ascontiguousarray(np.rot90(small, 2))
+        elif self.rotate_deg == 270:
+            small = np.ascontiguousarray(np.rot90(small, 1))
+
+        # Update FPS & metadata
+        self.fps_cnt += 1
+        now = time.monotonic()
+        if now - self.last_fps_t >= 0.5:
+            self.fps = self.fps_cnt / (now - self.last_fps_t)
+            self.fps_cnt = 0
+            self.last_fps_t = now
+            md = req.metadata
+            exp = md.get(lc.controls.ExposureTime, 0)
+            gain = md.get(lc.controls.AnalogueGain, 1.0)
+            lens = md.get(lc.controls.LensPosition, 0.0)
+            af_s = md.get(lc.controls.AfState, None)
+            af_txt = str(af_s).split(".")[-1] if af_s is not None else "Manual"
+            saved = f" · 已存 {os.path.basename(self.last_saved)}" if self.last_saved else ""
+            self._set_status(
+                f"IMX989 {w}×{h} | {self.fps:.1f} fps | 曝光 {exp/1000:.1f}ms | 增益 {gain:.1f}x | AF:{af_txt} (焦距 {lens:.0f}){saved}"
+            )
+
+        with self.frame_lock:
+            self.latest_rgb = small
+
+        GLib.idle_add(self.darea.queue_draw)
+
+        req.reuse()
+        self._apply_controls(req)
+        if self.running:
+            self.cam.queue_request(req)
+
+    def _save_jpeg(self, rgb_arr, fname):
+        try:
+            Image.fromarray(rgb_arr).save(fname, quality=94)
+            self.last_saved = fname
+            self._set_status(f"📸 已保存照片: {fname}")
+        except Exception as e:
+            self._set_status(f"保存失败: {e}")
+
+    def on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        cr.set_source_rgb(0.06, 0.06, 0.08)
+        cr.paint()
+
+        with self.frame_lock:
+            frame = self.latest_rgb
+
+        if frame is None:
+            return False
+
+        fh, fw, _ = frame.shape
+        surf = cairo.ImageSurface.create_for_data(
+            memoryview(frame), cairo.FORMAT_RGB24, fw, fh, fw * 4
+        )
+        scale = min(alloc.width / fw, alloc.height / fh)
+        dx = (alloc.width - fw * scale) / 2.0
+        dy = (alloc.height - fh * scale) / 2.0
+
+        cr.save()
+        cr.translate(dx, dy)
+        cr.scale(scale, scale)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        if time.monotonic() < self.flash_until:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.65)
+            cr.paint()
+        return False
+
+    def on_tap_viewfinder(self, widget, event):
+        self.trigger_af()
+        return True
+
+    def trigger_af(self):
+        with self.ctrl_lock:
+            self.af_manual = False
+            self.pending_af_trigger = True
+        self.af_btn.set_label("AF: 连续自动")
+        self.focus_scale.set_sensitive(False)
+
+    def on_toggle_af(self, btn):
+        with self.ctrl_lock:
+            self.af_manual = not self.af_manual
+        if self.af_manual:
+            btn.set_label("MF: 手动对焦")
+            self.focus_scale.set_sensitive(True)
+        else:
+            btn.set_label("AF: 连续自动")
+            self.focus_scale.set_sensitive(False)
+
+    def on_focus_slider(self, scale):
+        with self.ctrl_lock:
+            self.manual_lens_pos = scale.get_value()
+
+    def on_shutter(self, btn):
+        self.pending_capture = True
+
+    def on_cycle_mode(self, btn):
+        self.mode_idx = (self.mode_idx + 1) % len(MODES)
+        self.mode_btn.set_label(MODES[self.mode_idx][0])
+        threading.Thread(target=self.start_camera, daemon=True).start()
+
+    def on_cycle_rotate(self, btn):
+        self.rotate_deg = (self.rotate_deg + 90) % 360
+        self.rot_btn.set_label(f"旋转 {self.rotate_deg}°")
+
+    def on_open_gallery(self, btn):
+        subprocess.Popen(["xdg-open", DCIM_DIR])
+
+    def on_destroy(self, *args):
+        self.stop_camera()
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    win = ThorCameraApp()
+    win.show_all()
+    Gtk.main()

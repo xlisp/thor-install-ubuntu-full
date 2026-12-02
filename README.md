@@ -11,15 +11,17 @@
 | SoC | Qualcomm SM8475（骁龙 8+ Gen 1，taro 平台） |
 | 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM，保留于 Slot A） |
 | Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`） |
-| 主线内核 | ✅ `7.2.10-thor`（全内建 `=y`：原生 Adreno 730 GPU/OLED + USB OTG 全外设 + 5G IPA/RmNet/RMTFS + AudioReach 声卡/语音通话/听筒切换，[output/boot-full.img](output/boot-full.img)） |
+| 主线内核 | ✅ `7.2.10-thor+`（全内建 `=y`：原生 Adreno 730 GPU/OLED + USB OTG 全外设 + 5G IPA/RmNet/RMTFS + AudioReach 声卡/语音通话/听筒切换 + **Sony IMX989 1英寸主摄/CAMSS C-PHY/AK7316 对焦/PM8008I+PM8010J**，[output/boot-full.img](output/boot-full.img)） |
 | 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板（[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
 | 5G 移动网络 | ✅ **Snapdragon X65 5G NR SA + IPA v5.1 + QMAPv5 双栈（IPv4/IPv6）**，开机自动联网、断 WiFi 自动切换、室内实测 103.4 Mbps / 34.9 ms（[docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)） |
 | 电话 / 短信 / 音频 | ✅ **双向 VoLTE/VoNR 清晰通话（呼出 + 呼入响铃接听）+ 中英文短信 + PipeWire/SMPlayer 桌面音频全通**（自研 `thor-imsd`、修复 `ModemManager` netlink UAF、`XIAOMI-THOR-tplg.bin`、`CS35L41` 双功放校准 + TLMM 52 听筒切换 + `WCD938x` 双通道无冲突麦克风 + 桌面 `电话`/`短信`，[docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)） |
+| 主摄像头（1 英寸大底） | ✅ **Sony IMX989（50.3 MP 1 英寸传感器，3-trio MIPI C-PHY @ 2.947 Gsym/s）+ AK7316 对焦马达 + P24C128F EEPROM**，Adreno 730 OpenGL ES 3.2 GPU 加速 `libcamera` 软 ISP 30 fps 实时出图、对比度自动对焦/手动对焦与桌面 `相机` 应用（[docs/08-imx989-camera-bringup.md](docs/08-imx989-camera-bringup.md)） |
 | USB OTG | ✅ **Type-C 双角色（Host ↔ Device）**，UCSI 自动切换，内置 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口驱动（[docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
-| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + **电话/短信/音频** + 软键盘 + SSH/ADB） |
+| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + 电话/短信/音频 + **IMX989 1英寸主摄相机** + 软键盘 + SSH/ADB） |
 | 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |
 
 > **🎉 最新进展（2026-12-02）**：
+> - **Sony IMX989 一英寸大底主摄全链路点亮**：逆向提取 `thor` 双相机 PMIC（PM8010J + PM8008I）与 `TLMM 180` MIPI 开关、14-bit 增益公式及 2.947 Gsym/s 3-trio C-PHY 速率表；自研 [imx989.c](output/imx989.c) 驱动并补齐 CSIPHY v2.1.3 3.0/3.5 GSpS 速率档、PM8008 无 IRQ/56mV 压差与 AK7316 对焦马达；手机本机编译签名版 `libcamera 0.7.0-1ubuntu2thor1`（启用 **Adreno 730 OpenGL ES 3.2 GPU 硬件去拜耳 30 fps** + **AK7316 对比度自动对焦**），桌面新增触屏 **`相机`** 应用（[docs/08-imx989-camera-bringup.md](docs/08-imx989-camera-bringup.md)）；
 > - **双向清晰电话、中英文短信与 PipeWire 桌面音频全通**：攻克上游 `81voltd` 忽略 `profile_idx_3gpp`、Ubuntu 26.04 `ModemManager 1.25.95` netlink UAF 段错误、`WCD938x` SoundWire 双麦总线冲突、`Forte_acdb_cal.acdb` 缺失 `NETWORK=LTE` 校准键、PipeWire 开机 `Dummy Output` 以及 5G SA 小区 EPS Fallback 呼入失败等全部底层问题；实机实现 **呼出/呼入双向清晰通话 + 听筒/免提切换 + 中英文短信收发 + SMPlayer/PipeWire 桌面视频音频 + 来电自动让出/恢复声卡**（[docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)）；
 > - **GPU 与原生 OLED**：已彻底打通 **Adreno 730 GPU 硬件加速（OpenGL 4.6 / Glamor）与原生 1440×3200 三星 OLED 面板**，窗口拖动与打字丝滑流畅，并已预装 **RustDesk 1.5.3**；
 > - **5G 手机蜂窝流量**：已打通 **Snapdragon X65 基带 + IPA v5.1 + RmNet QMAPv5 + RMTFS/TQFTPSERV/ModemManager/NetworkManager**，开机零干预自动注册 **5G NR SA（`n41` 100MHz）**、获取 IPv4/IPv6 双栈地址，断 WiFi 自动切 5G（实测 `ping` 34.9 ms、室内 8 线程 103.4 Mbps 零丢包），桌面自带 **`5G 移动数据`** 触屏管理工具（支持一键换卡切四大运营商 APN）；
@@ -409,8 +411,9 @@ apt install phosh phoc phosh-mobile-settings   # 电话壳
 | UFS / USB RNDIS+ACM / SSH / ADB | ✅ 已验证 | Windows 免驱 RNDIS（`ssh root@169.254.42.1`）+ 串口 + `adb 169.254.42.1:5555` + RustDesk 1.5.3 |
 | 触摸 / 桌面 / 软键盘 / WiFi / 电池充电 | ✅ 已验证 | XFCE4 + STM FTM5 触摸 + `onboard`（顶栏 ⌨ 一键开关）+ QCA6490 `ath11k`（`wlp1s0` + `thor-wifi-ui`）+ ADSP `battmgr` |
 | **5G VoNR 语音通话、短信与 AudioReach 音频** | ✅ **已完成** | 自研 `thor-imsd` 打通 5G VoNR + SMS-over-IMS 全业务注册，内建 QDSP6/AudioReach + `Forte_acdb_cal.acdb` 语音图 + CS35L41 双功放校准 + TLMM 52 听筒/外放切换 + WCD938x 双麦 + 桌面 `电话`/`短信` 触屏应用与来电振铃（详见 [docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)） |
+| **Sony IMX989 一英寸主摄 + AK7316 自动对焦** | ✅ **已完成** | 自研 `imx989.c`（3-trio MIPI C-PHY @ 2.947 Gsym/s）+ PM8010J/PM8008I + CSIPHY v2.1.3 3.0 GSpS + AK7316 对焦马达 + P24C128F EEPROM + 签名版 `libcamera 0.7.0-1ubuntu2thor1`（Adreno 730 GPU 软 ISP 30 fps + 对比度自动对焦）+ 桌面 `相机` 应用（详见 [docs/08-imx989-camera-bringup.md](docs/08-imx989-camera-bringup.md)） |
 | X 轴线性马达（AW8697） | ⏸ 待接入 | 已实机验证 `i2c2` `0x5a` 芯片 ID 为 `0x97`（AW8697），暂未接入键盘震动 |
-| 相机（IMX989）/ 屏下指纹 / NFC | ⏸ 待接入 | 主线尚缺 IMX989 传感器驱动；超声波指纹与 NQ NFC 无主线开源栈 |
+| 副摄（超广角/潜望/前摄）/ 屏下指纹 / NFC | ⏸ 待接入 | 主摄 IMX989 已全通；其余副摄可复用同套路线逐颗追加；超声波指纹与 NQ NFC 无主线开源栈 |
 
 **快捷重刷（Windows PowerShell，严格锁定 Slot B）**：
 

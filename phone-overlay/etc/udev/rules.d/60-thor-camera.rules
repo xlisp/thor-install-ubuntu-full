@@ -1,0 +1,3 @@
+# Xiaomi 12S Ultra (thor): dma-buf memory for libcamera software ISP
+KERNEL=="udmabuf", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660"

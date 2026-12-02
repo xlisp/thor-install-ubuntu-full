@@ -148,11 +148,39 @@ def extract_ip(bout, ip_fam):
     return None
 
 
+_RAT_APPLIED = False
+
+
+def apply_preferred_rat_mode(mid):
+    """Apply persistent RAT mode once per boot (default '4g' for reliable incoming VoLTE calls)."""
+    global _RAT_APPLIED
+    if _RAT_APPLIED:
+        return
+    _RAT_APPLIED = True
+    mode_file = "/etc/thor-modem-mode"
+    mode = "4g"
+    try:
+        with open(mode_file, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            if val:
+                mode = val
+    except OSError:
+        pass
+    if mode == "4g":
+        rc, _, err = run_mmcli(["-m", mid, "--set-allowed-modes=4g"], timeout=10)
+        log(f"Applied boot RAT mode=4g (rc={rc} {err.strip()})")
+    elif mode == "4g|5g":
+        rc, _, err = run_mmcli(["-m", mid, "--set-allowed-modes=4g|5g", "--set-preferred-mode=5g"], timeout=10)
+        log(f"Applied boot RAT mode=4g|5g pref=5g (rc={rc} {err.strip()})")
+
+
 def connect_ims_bearer(apn, ip_fam, profile_id):
     mid = wait_for_modem(30)
     if not mid:
         log("Modem not ready in ModemManager")
         return None, None, None
+
+    apply_preferred_rat_mode(mid)
 
     # Reuse already-connected IMS bearer if present
     bid, addr = find_existing_ims_bearer(mid, profile_id, apn, ip_fam)

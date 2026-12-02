@@ -176,3 +176,19 @@ flowchart LR
   - 在手机端拉取源码打入上游补丁 [output/patches/modemmanager-netlink-uaf.patch](../output/patches/modemmanager-netlink-uaf.patch)（commit `9317cbc4`），编译安装 `modemmanager 1.25.95-1ubuntu1thor1` 与 `libmm-glib0`，并通过 [phone-overlay/etc/apt/preferences.d/modemmanager-thor.pref](../phone-overlay/etc/apt/preferences.d/modemmanager-thor.pref) 与 [phone-overlay/etc/systemd/system/ModemManager.service.d/10-thor-modemmanager.conf](../phone-overlay/etc/systemd/system/ModemManager.service.d/10-thor-modemmanager.conf) 锁定版本并启用 `--test-quick-suspend-resume`；
   - 更新 [phone-overlay/usr/local/sbin/thor-imsd](../phone-overlay/usr/local/sbin/thor-imsd)：在 `STOP_CONNECTION` 后主动回发 `CONNECTION_CHANGED (disconnected)`，并新增 8 秒周期 IMS Bearer 看门狗自动通知基带重建。
 - **实测验证**：整机冷启动 + 射频 `low-power → online` 切换压力测试下，`ModemManager` **零崩溃**，`thor-imsd` 3 秒内自动完成 `STOP_CONNECTION → START_CONNECTION` 并同时保持 `ims`（profile 2 IPv6）与 `cbnet` 双 Bearer 在线，IMSA 注册状态 `2 (Registered)`、`VoIP/SMS = 2 (FULL)`，`10099` 3 秒内接通。
+
+### 6.5 5G SA 小区 EPS Fallback（5G→4G 语音回落）导致呼入提示“无法接通”
+- **现象**：在 `ModemManager` 零崩溃且 IMS 满格注册的状态下，本机呼出正常清晰，但外部手机拨打本机仍提示“无法接通”；同时日志显示本机驻留在室内弱信号 5G SA 小区（`n41` ARFCN `504990`、RSRP `-103 dBm`、SNR `-2.0 dB`），每次发起呼叫基带均需先触发 5G→4G EPS Fallback（`radio interface: lte`、`cs-domain-not-available`），呼出延迟最长 38 秒，呼入寻呼回落则直接超时失败。
+- **修复**：
+  - 将基带模式切换为 **4G LTE 直连 VoLTE**（`mmcli -m 0 --set-allowed-modes=4g`）后，信号立即由 28% 升至 **62%**，IMS 与数据双 Bearer 保持在线，`10099` 呼出 **2 秒直通**，**外部手机呼入立即响铃接通、双方通话清晰**；
+  - 在 [phone-overlay/usr/local/sbin/thor-imsd](../phone-overlay/usr/local/sbin/thor-imsd) 中增加开机一次性读取 `/etc/thor-modem-mode`（默认 `4g` 保证来电稳定接通），并在桌面 [thor-5g-ui](../phone-overlay/usr/local/bin/thor-5g-ui) 新增 **`4G VoLTE（通话稳）`** 一键切换按钮，用户可按需随时在 4G VoLTE 与 4G/5G 间切换。
+
+---
+
+## 7. 最终真机端到端验收清单（全部实测通过）
+
+- [x] **外部手机呼入本机**：4G VoLTE 下立即响铃、桌面弹出 `电话` 接听界面、接听后双向语音清晰无杂音；
+- [x] **本机呼出外部手机 / `10099`**：2 秒接通，听筒与免提外放清晰、对方收音清晰无沙沙底噪；
+- [x] **中英文短信收发**：发送与实时接收 UTF-8 中文短信正常，带桌面通知与提示音；
+- [x] **桌面多媒体音频（PipeWire / SMPlayer / mpv）**：冷启动自动就绪 `Built-in Audio Speakers` 与 `Internal Microphones`（无 `Dummy Output`），视频播放声音正常，来电自动释放声卡、挂断自动恢复；
+- [x] **ModemManager 与 IMS 长时稳定**：修复 `mm-netlink.c:242` UAF 崩溃并加锁防覆盖，`thor-imsd` 具备 `STOP_CONNECTION` 断连上报与 8 秒看门狗自动重建。

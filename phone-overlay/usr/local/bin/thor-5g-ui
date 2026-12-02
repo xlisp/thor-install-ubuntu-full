@@ -50,6 +50,10 @@ class CellularApp(Gtk.Window):
         vbox.pack_start(row1, False, False, 0)
 
         row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_4g_only = Gtk.Button(label="4G VoLTE（通话稳）")
+        btn_4g_only.connect("clicked", lambda *_: self.set_mode("4g", None))
+        row2.pack_start(btn_4g_only, True, True, 0)
+
         btn_5g_pref = Gtk.Button(label="4G/5G（优先5G）")
         btn_5g_pref.connect("clicked", lambda *_: self.set_mode("4g|5g", "5g"))
         row2.pack_start(btn_5g_pref, True, True, 0)

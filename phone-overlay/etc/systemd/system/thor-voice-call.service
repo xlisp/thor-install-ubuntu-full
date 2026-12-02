@@ -1,0 +1,13 @@
+[Unit]
+Description=Xiaomi 12S Ultra (thor) voice call AudioReach audio daemon
+After=ModemManager.service thor-speaker-protection.service
+Wants=ModemManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/thor-voice-call
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

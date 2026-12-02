@@ -11,14 +11,16 @@
 | SoC | Qualcomm SM8475（骁龙 8+ Gen 1，taro 平台） |
 | 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM，保留于 Slot A） |
 | Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`） |
-| 主线内核 | ✅ `7.2.10-thor`（全内建 `=y`：原生 Adreno 730 GPU/OLED + USB OTG 全外设 + 5G IPA/RmNet/RMTFS，[output/boot-full.img](output/boot-full.img)） |
+| 主线内核 | ✅ `7.2.10-thor`（全内建 `=y`：原生 Adreno 730 GPU/OLED + USB OTG 全外设 + 5G IPA/RmNet/RMTFS + AudioReach 声卡/语音通话/听筒切换，[output/boot-full.img](output/boot-full.img)） |
 | 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板（[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
 | 5G 移动网络 | ✅ **Snapdragon X65 5G NR SA + IPA v5.1 + QMAPv5 双栈（IPv4/IPv6）**，开机自动联网、断 WiFi 自动切换、室内实测 103.4 Mbps / 34.9 ms（[docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)） |
+| 电话 / 短信 / 音频 | ✅ **5G VoNR / 4G VoLTE 通话 + 中英文短信 + AudioReach 音频全通**（自研 `thor-imsd`、`XIAOMI-THOR-tplg.bin`、`CS35L41` 双功放校准 + TLMM 52 听筒/外放切换 + `WCD938x` 双麦 + 桌面 `电话`/`短信` 与来电振铃，[docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)） |
 | USB OTG | ✅ **Type-C 双角色（Host ↔ Device）**，UCSI 自动切换，内置 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口驱动（[docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
-| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + 软键盘 + SSH/ADB） |
+| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + **电话/短信/音频** + 软键盘 + SSH/ADB） |
 | 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |
 
-> **🎉 最新进展（2026-12-01）**：
+> **🎉 最新进展（2026-12-02）**：
+> - **5G VoNR / 4G VoLTE 电话、短信与全套音频**：攻克上游 `81voltd` 忽略 `profile_idx_3gpp` 导致 IMS 失败的缺陷，自研 `thor-imsd` 打通中国广电 46015 **5G VoNR + SMS-over-IMS 全业务注册**；内建 QDSP6/AudioReach 与 TLMM 52 听筒/外放切换开关，基于本机 `Forte_acdb_cal.acdb` 编译 `XIAOMI-THOR-tplg.bin`，实机打通 **CS35L41 双扬声器（带出厂阻抗保护校准）+ 听筒切换 + WCD938x 双麦克风 + 实网拨打/接听与中英文短信收发**，桌面新增 **`电话`** / **`短信`** 触屏应用及后台来电振铃与短信提醒（[docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)）；
 > - **GPU 与原生 OLED**：已彻底打通 **Adreno 730 GPU 硬件加速（OpenGL 4.6 / Glamor）与原生 1440×3200 三星 OLED 面板**，窗口拖动与打字丝滑流畅，并已预装 **RustDesk 1.5.3**；
 > - **5G 手机蜂窝流量**：已打通 **Snapdragon X65 基带 + IPA v5.1 + RmNet QMAPv5 + RMTFS/TQFTPSERV/ModemManager/NetworkManager**，开机零干预自动注册 **5G NR SA（`n41` 100MHz）**、获取 IPv4/IPv6 双栈地址，断 WiFi 自动切 5G（实测 `ping` 34.9 ms、室内 8 线程 103.4 Mbps 零丢包），桌面自带 **`5G 移动数据`** 触屏管理工具（支持一键换卡切四大运营商 APN）；
 > - **USB OTG 外设**：已打通 Type-C UCSI 自动主从切换，插 U 盘自动挂载 `/media/ubuntu/`、直连 ESP32 串口免权限、切回电脑自动恢复 USB 调试网卡；
@@ -406,7 +408,7 @@ apt install phosh phoc phosh-mobile-settings   # 电话壳
 | **USB OTG 双角色（Host / Device）** | ✅ **已完成** | `dr_mode = "otg"` + `pmic-glink` UCSI 自动角色切换，全内建 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口/USB 网卡驱动，切回电脑自动恢复 `usb0`（详见 [docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
 | UFS / USB RNDIS+ACM / SSH / ADB | ✅ 已验证 | Windows 免驱 RNDIS（`ssh root@169.254.42.1`）+ 串口 + `adb 169.254.42.1:5555` + RustDesk 1.5.3 |
 | 触摸 / 桌面 / 软键盘 / WiFi / 电池充电 | ✅ 已验证 | XFCE4 + STM FTM5 触摸 + `onboard`（顶栏 ⌨ 一键开关）+ QCA6490 `ath11k`（`wlp1s0` + `thor-wifi-ui`）+ ADSP `battmgr` |
-| 扬声器 / 通话音频（AudioReach） | ⏸ 待接入 | CS35L41 + WCD938x 驱动已内建，待补 `thor` 专属 AudioReach 拓扑（tplg）与 ACDB |
+| **5G VoNR 语音通话、短信与 AudioReach 音频** | ✅ **已完成** | 自研 `thor-imsd` 打通 5G VoNR + SMS-over-IMS 全业务注册，内建 QDSP6/AudioReach + `Forte_acdb_cal.acdb` 语音图 + CS35L41 双功放校准 + TLMM 52 听筒/外放切换 + WCD938x 双麦 + 桌面 `电话`/`短信` 触屏应用与来电振铃（详见 [docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)） |
 | X 轴线性马达（AW8697） | ⏸ 待接入 | 已实机验证 `i2c2` `0x5a` 芯片 ID 为 `0x97`（AW8697），暂未接入键盘震动 |
 | 相机（IMX989）/ 屏下指纹 / NFC | ⏸ 待接入 | 主线尚缺 IMX989 传感器驱动；超声波指纹与 NQ NFC 无主线开源栈 |
 

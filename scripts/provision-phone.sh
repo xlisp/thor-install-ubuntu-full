@@ -19,7 +19,7 @@ if ! id ubuntu >/dev/null 2>&1; then
     useradd -m -s /bin/bash -G sudo,adm,netdev,dialout,plugdev,video,input,audio ubuntu
     echo "ubuntu:ubuntu" | chpasswd
 else
-    usermod -aG dialout,plugdev ubuntu
+    usermod -aG dialout,plugdev,audio ubuntu
 fi
 echo "root:thor" | chpasswd
 
@@ -41,15 +41,21 @@ apt-get install -y --no-install-recommends \
     git vim htop lsof tmux tree file unzip zip usbutils pciutils \
     python3 python3-pip python3-venv python3-dev \
     mesa-utils mesa-vulkan-drivers erofs-utils \
-    rmtfs tqftpserv qrtr-tools modemmanager libqmi-utils mobile-broadband-provider-info
+    rmtfs tqftpserv qrtr-tools modemmanager libqmi-utils mobile-broadband-provider-info \
+    alsa-utils alsa-ucm-conf m4 libnotify-bin dbus-user-session
 
 echo "=== 3. Deploy phone-overlay files ==="
 cp -a "$OVERLAY/." /
 
-chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup /usr/local/sbin/thor-usb-mount
-chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-5g-ui /usr/local/bin/thor-start-onboard /usr/local/bin/thor-toggle-kb
+chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup /usr/local/sbin/thor-usb-mount \
+          /usr/local/sbin/thor-imsd /usr/local/sbin/thor-speaker-protection
+chmod 755 /usr/local/libexec/thor-voice-pcm /usr/local/libexec/thor-voice-call
+chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-5g-ui /usr/local/bin/thor-start-onboard \
+          /usr/local/bin/thor-toggle-kb /usr/local/bin/thor-callaudio /usr/local/bin/thor-phone-ui \
+          /usr/local/bin/thor-sms-ui /usr/local/bin/thor-telephony-notify /usr/local/bin/thor-gen-sounds
 chmod 755 /home/ubuntu/Desktop/*.desktop
-mkdir -p /media/ubuntu
+mkdir -p /media/ubuntu /usr/share/sounds/thor
+/usr/local/bin/thor-gen-sounds || true
 chown -R ubuntu:ubuntu /home/ubuntu/.config /home/ubuntu/Desktop /media/ubuntu
 
 echo "=== 4. Create *.mdt -> *.mbn firmware symlinks and extract modem_pr / *.jsn ==="
@@ -77,11 +83,15 @@ udevadm control --reload-rules 2>/dev/null || true
 systemctl enable thor-usb-gadget.service 2>/dev/null || true
 systemctl enable thor-hw-bringup.service
 systemctl enable tqftpserv.service
+systemctl enable thor-imsd.service
 systemctl enable rmtfs.service
 systemctl enable ModemManager.service
+systemctl enable thor-speaker-protection.service
+systemctl enable thor-voice-call.service
 systemctl enable thor-adbd.service
 systemctl enable NetworkManager
 systemctl enable lightdm
+systemctl disable 81voltd.service 2>/dev/null || true
 systemctl disable thor-firmware-setup.service 2>/dev/null || true
 
 echo "=== 6. Restart core services ==="
@@ -89,8 +99,11 @@ systemctl restart polkit 2>/dev/null || true
 systemctl restart NetworkManager 2>/dev/null || true
 /usr/local/sbin/thor-hw-bringup || true
 systemctl restart tqftpserv.service 2>/dev/null || true
+systemctl restart thor-imsd.service 2>/dev/null || true
 systemctl restart rmtfs.service 2>/dev/null || true
 systemctl restart ModemManager.service 2>/dev/null || true
+systemctl restart thor-speaker-protection.service 2>/dev/null || true
+systemctl restart thor-voice-call.service 2>/dev/null || true
 systemctl restart thor-adbd.service || true
 systemctl restart lightdm
 

@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""Touch-friendly Phone Dialer & In-Call UI for Xiaomi 12S Ultra (thor) Ubuntu."""
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import threading
+import time
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, Gio, GLib
+
+MM = "org.freedesktop.ModemManager1"
+MM_PATH = "/org/freedesktop/ModemManager1"
+MODEM_IFACE = "org.freedesktop.ModemManager1.Modem"
+VOICE_IFACE = "org.freedesktop.ModemManager1.Modem.Voice"
+CALL_IFACE = "org.freedesktop.ModemManager1.Call"
+
+STATE_NAMES = {
+    0: "准备中",
+    1: "正在拨号...",
+    2: "对方振铃中...",
+    3: "来电振铃",
+    4: "通话中",
+    5: "通话保持",
+    6: "来电等待",
+    7: "已挂断",
+}
+
+DATA_DIR = os.path.expanduser("~/.local/share/thor-telephony")
+CALLS_LOG = os.path.join(DATA_DIR, "calls.json")
+
+
+def ensure_data_dir():
+    os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def load_call_history():
+    try:
+        with open(CALLS_LOG, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def save_call_history(items):
+    ensure_data_dir()
+    try:
+        with open(CALLS_LOG, "w", encoding="utf-8") as f:
+            json.dump(items[:100], f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def query_ims_status():
+    """Return (registered: bool, number: str) via QRTR IMSA."""
+    try:
+        out = subprocess.check_output(["qrtr-lookup"], text=True, timeout=3)
+        imsa_port = None
+        for line in out.splitlines():
+            p = line.split()
+            if len(p) >= 5 and p[0] == "33" and p[3] == "0":
+                imsa_port = int(p[4])
+                break
+        if imsa_port is None:
+            return False, ""
+        s = socket.socket(42, socket.SOCK_DGRAM)
+        s.settimeout(2.0)
+        tlv = struct.pack("<BHI", 0x10, 4, 0)
+        s.sendto(struct.pack("<BHHH", 0, 1, 0x0033, len(tlv)) + tlv, (0, imsa_port))
+        s.recvfrom(4096)
+        s.sendto(struct.pack("<BHHH", 0, 2, 0x0020, 0), (0, imsa_port))
+        d, _ = s.recvfrom(4096)
+        s.close()
+        pos, mlen = 7, struct.unpack_from("<BHHH", d, 0)[3]
+        reg = False
+        num = ""
+        while pos + 3 <= 7 + mlen:
+            t, l = struct.unpack_from("<BH", d, pos)
+            v = d[pos + 3:pos + 3 + l]
+            pos += 3 + l
+            if t == 0x12 and len(v) >= 4:
+                reg = struct.unpack_from("<I", v, 0)[0] == 2
+            elif t == 0x15:
+                m = re.search(rb"tel:(\+?[0-9]+)", v)
+                if m:
+                    num = m.group(1).decode("ascii", errors="ignore")
+        return reg, num
+    except Exception:
+        return False, ""
+
+
+class PhoneApp(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="电话")
+        self.set_default_size(700, 1080)
+        self.set_border_width(12)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            .dial-entry { font-size: 28px; font-weight: bold; padding: 10px; }
+            .dial-btn { font-size: 26px; font-weight: bold; min-height: 76px; }
+            .call-btn { font-size: 22px; font-weight: bold; min-height: 72px; background: #2e9e4f; color: white; }
+            .hangup-btn { font-size: 22px; font-weight: bold; min-height: 72px; background: #d93838; color: white; }
+            .ctrl-btn { font-size: 18px; min-height: 62px; }
+            .status-bar { font-size: 15px; padding: 6px; }
+            .call-banner { font-size: 26px; font-weight: bold; }
+            .call-sub { font-size: 18px; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.modem_path = None
+        self.active_call_path = None
+        self.active_call_state = None
+        self.active_call_number = ""
+        self.active_call_dir = 0
+        self.call_start_ts = None
+        self.speaker_on = False
+        self.mic_muted = False
+        self.logged_calls = set()
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(root)
+
+        # Status bar
+        status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status_lbl = Gtk.Label(label="正在连接基带...")
+        self.status_lbl.set_xalign(0)
+        self.status_lbl.get_style_context().add_class("status-bar")
+        status_row.pack_start(self.status_lbl, True, True, 0)
+
+        sms_btn = Gtk.Button(label="短信")
+        sms_btn.connect("clicked", lambda *_: subprocess.Popen(["/usr/local/bin/thor-sms-ui"]))
+        status_row.pack_end(sms_btn, False, False, 0)
+        root.pack_start(status_row, False, False, 0)
+
+        # Active / incoming call overlay card (hidden when idle)
+        self.call_frame = Gtk.Frame()
+        call_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        call_box.set_border_width(14)
+        self.call_frame.add(call_box)
+
+        self.call_num_lbl = Gtk.Label(label="")
+        self.call_num_lbl.get_style_context().add_class("call-banner")
+        call_box.pack_start(self.call_num_lbl, False, False, 0)
+
+        self.call_state_lbl = Gtk.Label(label="")
+        self.call_state_lbl.get_style_context().add_class("call-sub")
+        call_box.pack_start(self.call_state_lbl, False, False, 0)
+
+        # In-call audio controls
+        self.audio_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.spk_btn = Gtk.ToggleButton(label="🔊 免提外放")
+        self.spk_btn.get_style_context().add_class("ctrl-btn")
+        self.spk_btn.connect("toggled", self.on_toggle_speaker)
+        self.audio_row.pack_start(self.spk_btn, True, True, 0)
+
+        self.mute_btn = Gtk.ToggleButton(label="🎙 静音")
+        self.mute_btn.get_style_context().add_class("ctrl-btn")
+        self.mute_btn.connect("toggled", self.on_toggle_mute)
+        self.audio_row.pack_start(self.mute_btn, True, True, 0)
+        call_box.pack_start(self.audio_row, False, False, 0)
+
+        vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        vol_row.pack_start(Gtk.Label(label="通话音量"), False, False, 0)
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 10, 100, 5)
+        self.vol_scale.set_value(85)
+        self.vol_scale.connect("value-changed", self.on_volume_changed)
+        vol_row.pack_start(self.vol_scale, True, True, 0)
+        call_box.pack_start(vol_row, False, False, 0)
+
+        # Answer / Hangup buttons
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.answer_btn = Gtk.Button(label="📞 接听")
+        self.answer_btn.get_style_context().add_class("call-btn")
+        self.answer_btn.connect("clicked", self.on_answer)
+        act_row.pack_start(self.answer_btn, True, True, 0)
+
+        self.hangup_btn = Gtk.Button(label="✕ 挂断")
+        self.hangup_btn.get_style_context().add_class("hangup-btn")
+        self.hangup_btn.connect("clicked", self.on_hangup)
+        act_row.pack_start(self.hangup_btn, True, True, 0)
+        call_box.pack_start(act_row, False, False, 0)
+
+        root.pack_start(self.call_frame, False, False, 0)
+
+        # Notebook: Dialpad + Recent calls
+        self.notebook = Gtk.Notebook()
+        root.pack_start(self.notebook, True, True, 0)
+
+        # Tab 1: Dialpad
+        dial_tab = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        dial_tab.set_border_width(8)
+
+        entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.num_entry = Gtk.Entry()
+        self.num_entry.set_placeholder_text("输入电话号码...")
+        self.num_entry.get_style_context().add_class("dial-entry")
+        self.num_entry.connect("activate", self.on_dial)
+        entry_row.pack_start(self.num_entry, True, True, 0)
+
+        del_btn = Gtk.Button(label="⌫")
+        del_btn.get_style_context().add_class("dial-btn")
+        del_btn.connect("clicked", self.on_backspace)
+        entry_row.pack_end(del_btn, False, False, 0)
+        dial_tab.pack_start(entry_row, False, False, 0)
+
+        grid = Gtk.Grid(row_spacing=10, column_spacing=10)
+        grid.set_row_homogeneous(True)
+        grid.set_column_homogeneous(True)
+        keys = [
+            ("1", ""), ("2", "ABC"), ("3", "DEF"),
+            ("4", "GHI"), ("5", "JKL"), ("6", "MNO"),
+            ("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ"),
+            ("*", ""), ("0", "+"), ("#", ""),
+        ]
+        for idx, (digit, sub) in enumerate(keys):
+            lbl = f"{digit}\n{sub}" if sub else digit
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("dial-btn")
+            b.connect("clicked", self.on_digit, digit)
+            grid.attach(b, idx % 3, idx // 3, 1, 1)
+        dial_tab.pack_start(grid, True, True, 0)
+
+        dial_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.dial_btn = Gtk.Button(label="📞 拨号")
+        self.dial_btn.get_style_context().add_class("call-btn")
+        self.dial_btn.connect("clicked", self.on_dial)
+        dial_row.pack_start(self.dial_btn, True, True, 0)
+
+        clr_btn = Gtk.Button(label="清空")
+        clr_btn.get_style_context().add_class("ctrl-btn")
+        clr_btn.connect("clicked", lambda *_: self.num_entry.set_text(""))
+        dial_row.pack_end(clr_btn, False, False, 0)
+        dial_tab.pack_start(dial_row, False, False, 0)
+
+        self.notebook.append_page(dial_tab, Gtk.Label(label="  拨号盘  "))
+
+        # Tab 2: Recent calls
+        hist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hist_box.set_border_width(8)
+        sw = Gtk.ScrolledWindow()
+        self.hist_list = Gtk.ListBox()
+        self.hist_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        sw.add(self.hist_list)
+        hist_box.pack_start(sw, True, True, 0)
+
+        clr_hist_btn = Gtk.Button(label="清空通话记录")
+        clr_hist_btn.connect("clicked", self.on_clear_history)
+        hist_box.pack_end(clr_hist_btn, False, False, 0)
+        self.notebook.append_page(hist_box, Gtk.Label(label="  通话记录  "))
+
+        self.msg_lbl = Gtk.Label(label="")
+        self.msg_lbl.set_xalign(0)
+        root.pack_end(self.msg_lbl, False, False, 0)
+
+        # Subscribe to ModemManager signals
+        self.bus.signal_subscribe(MM, VOICE_IFACE, "CallAdded", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_call_added)
+        self.bus.signal_subscribe(MM, VOICE_IFACE, "CallDeleted", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_call_deleted)
+        self.bus.signal_subscribe(MM, CALL_IFACE, "StateChanged", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_call_state_changed)
+
+        self.show_all()
+        self.call_frame.hide()
+
+        self.refresh_history()
+        self.scan_modem_and_calls()
+        GLib.timeout_add_seconds(1, self.on_tick)
+        GLib.timeout_add_seconds(10, self.refresh_status_async)
+        self.refresh_status_async()
+
+    def refresh_status_async(self):
+        def worker():
+            try:
+                objs = self.bus.call_sync(
+                    MM, MM_PATH, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                    None, None, Gio.DBusCallFlags.NONE, 3000, None
+                ).unpack()[0]
+                mpath = None
+                op = ""
+                sig = 0
+                for p, ifaces in objs.items():
+                    if MODEM_IFACE in ifaces:
+                        mpath = p
+                        sig_t = ifaces[MODEM_IFACE].get("SignalQuality", (0, False))
+                        sig = sig_t[0] if isinstance(sig_t, tuple) else 0
+                        g3 = ifaces.get("org.freedesktop.ModemManager1.Modem.Modem3gpp", {})
+                        op = g3.get("OperatorName", "") or g3.get("OperatorCode", "")
+                        break
+                ims_ok, my_num = query_ims_status()
+                ims_txt = "VoNR/VoLTE ✓" if ims_ok else "IMS 未注册"
+                num_txt = f"  本机: {my_num}" if my_num else ""
+                if mpath:
+                    self.modem_path = mpath
+                    txt = f"📶 {op or '蜂窝网络'} ({sig}%) | {ims_txt}{num_txt}"
+                else:
+                    txt = "未检测到蜂窝基带"
+            except Exception as e:
+                txt = f"基带查询异常: {e}"
+            GLib.idle_add(self.status_lbl.set_text, txt)
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def get_call_props(self, path):
+        try:
+            v = self.bus.call_sync(
+                MM, path, "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", (CALL_IFACE,)), GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE, 2000, None
+            ).unpack()[0]
+            return v
+        except Exception:
+            return None
+
+    def scan_modem_and_calls(self):
+        try:
+            objs = self.bus.call_sync(
+                MM, MM_PATH, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                None, None, Gio.DBusCallFlags.NONE, 3000, None
+            ).unpack()[0]
+            for p, ifaces in objs.items():
+                if MODEM_IFACE in ifaces:
+                    self.modem_path = p
+                if VOICE_IFACE in ifaces:
+                    for cp in ifaces[VOICE_IFACE].get("Calls", []):
+                        props = self.get_call_props(cp)
+                        if props and props.get("State", 7) != 7:
+                            self.attach_call(cp, props)
+                            return
+        except Exception:
+            pass
+        self.clear_active_call()
+
+    def attach_call(self, path, props):
+        self.active_call_path = path
+        self.active_call_state = props.get("State", 0)
+        self.active_call_number = props.get("Number", "未知号码")
+        self.active_call_dir = props.get("Direction", 0)
+        if self.active_call_state == 4 and self.call_start_ts is None:
+            self.call_start_ts = time.time()
+        self.update_call_ui()
+
+    def clear_active_call(self):
+        self.active_call_path = None
+        self.active_call_state = None
+        self.call_start_ts = None
+        self.speaker_on = False
+        self.mic_muted = False
+        self.spk_btn.handler_block_by_func(self.on_toggle_speaker)
+        self.spk_btn.set_active(False)
+        self.spk_btn.handler_unblock_by_func(self.on_toggle_speaker)
+        self.mute_btn.handler_block_by_func(self.on_toggle_mute)
+        self.mute_btn.set_active(False)
+        self.mute_btn.handler_unblock_by_func(self.on_toggle_mute)
+        self.call_frame.hide()
+
+    def update_call_ui(self):
+        if not self.active_call_path or self.active_call_state == 7:
+            self.clear_active_call()
+            return
+        self.call_frame.show_all()
+        self.call_num_lbl.set_text(self.active_call_number or "未知号码")
+        st = self.active_call_state
+        st_name = STATE_NAMES.get(st, f"状态 {st}")
+        if st == 4 and self.call_start_ts:
+            sec = int(time.time() - self.call_start_ts)
+            st_name = f"通话中  {sec // 60:02d}:{sec % 60:02d}"
+        self.call_state_lbl.set_text(st_name)
+        if st == 3:  # RINGING_IN
+            self.answer_btn.show()
+            self.audio_row.hide()
+        else:
+            self.answer_btn.hide()
+            self.audio_row.show()
+        self.present()
+
+    def record_call(self, path, number, direction, duration):
+        if path in self.logged_calls:
+            return
+        self.logged_calls.add(path)
+        items = load_call_history()
+        items.insert(0, {
+            "number": number or "未知号码",
+            "direction": "来电" if direction == 1 else "去电",
+            "time": time.strftime("%m-%d %H:%M"),
+            "duration": duration,
+        })
+        save_call_history(items)
+        self.refresh_history()
+
+    def on_call_added(self, conn, sender, path, iface, sig, params):
+        cp = params.unpack()[0]
+        props = self.get_call_props(cp)
+        if props and props.get("State", 7) != 7:
+            self.attach_call(cp, props)
+
+    def on_call_deleted(self, conn, sender, path, iface, sig, params):
+        cp = params.unpack()[0]
+        if cp == self.active_call_path:
+            self.clear_active_call()
+
+    def on_call_state_changed(self, conn, sender, path, iface, sig, params):
+        old, new, reason = params.unpack()
+        if path != self.active_call_path:
+            props = self.get_call_props(path)
+            if props and new != 7:
+                self.attach_call(path, props)
+                return
+        self.active_call_state = new
+        if new == 4 and self.call_start_ts is None:
+            self.call_start_ts = time.time()
+        if new == 7:
+            dur = int(time.time() - self.call_start_ts) if self.call_start_ts else 0
+            self.record_call(path, self.active_call_number, self.active_call_dir, dur)
+            self.clear_active_call()
+            # Clean up terminated call object in background
+            if self.modem_path:
+                threading.Thread(
+                    target=lambda p=path, mp=self.modem_path: self._delete_call(mp, p),
+                    daemon=True,
+                ).start()
+        else:
+            self.update_call_ui()
+
+    def _delete_call(self, modem_path, call_path):
+        try:
+            self.bus.call_sync(
+                MM, modem_path, VOICE_IFACE, "DeleteCall",
+                GLib.Variant("(o)", (call_path,)), None, Gio.DBusCallFlags.NONE, 3000, None
+            )
+        except Exception:
+            pass
+
+    def on_tick(self):
+        if self.active_call_path and self.active_call_state == 4:
+            self.update_call_ui()
+        return True
+
+    def on_digit(self, _btn, digit):
+        if self.active_call_path and self.active_call_state == 4:
+            # Send DTMF during active call
+            try:
+                self.bus.call_sync(
+                    MM, self.active_call_path, CALL_IFACE, "SendDtmf",
+                    GLib.Variant("(s)", (digit,)), None, Gio.DBusCallFlags.NONE, 2000, None
+                )
+                self.msg_lbl.set_text(f"已发送按键音: {digit}")
+            except Exception as e:
+                self.msg_lbl.set_text(f"DTMF 失败: {e}")
+        else:
+            self.num_entry.set_text(self.num_entry.get_text() + digit)
+
+    def on_backspace(self, _btn):
+        txt = self.num_entry.get_text()
+        if txt:
+            self.num_entry.set_text(txt[:-1])
+
+    def on_dial(self, *_):
+        num = re.sub(r"[\s-]", "", self.num_entry.get_text().strip())
+        if not num:
+            self.msg_lbl.set_text("请输入要拨打的号码")
+            return
+        if not self.modem_path:
+            self.scan_modem_and_calls()
+        if not self.modem_path:
+            self.msg_lbl.set_text("未检测到蜂窝基带")
+            return
+        self.msg_lbl.set_text(f"正在呼叫 {num}...")
+
+        def worker():
+            try:
+                res = self.bus.call_sync(
+                    MM, self.modem_path, VOICE_IFACE, "CreateCall",
+                    GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", num)},)),
+                    GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 5000, None
+                )
+                cp = res.unpack()[0]
+                self.bus.call_sync(
+                    MM, cp, CALL_IFACE, "Start", None, None,
+                    Gio.DBusCallFlags.NONE, 10000, None
+                )
+                props = self.get_call_props(cp) or {"Number": num, "State": 1, "Direction": 2}
+                GLib.idle_add(self.attach_call, cp, props)
+                GLib.idle_add(self.msg_lbl.set_text, "")
+            except Exception as e:
+                GLib.idle_add(self.msg_lbl.set_text, f"拨号失败: {e}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_answer(self, _btn):
+        if not self.active_call_path:
+            return
+        cp = self.active_call_path
+        def worker():
+            try:
+                self.bus.call_sync(MM, cp, CALL_IFACE, "Accept", None, None,
+                                   Gio.DBusCallFlags.NONE, 5000, None)
+            except Exception as e:
+                GLib.idle_add(self.msg_lbl.set_text, f"接听失败: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_hangup(self, _btn):
+        if not self.active_call_path:
+            return
+        cp = self.active_call_path
+        def worker():
+            try:
+                self.bus.call_sync(MM, cp, CALL_IFACE, "Hangup", None, None,
+                                   Gio.DBusCallFlags.NONE, 5000, None)
+            except Exception as e:
+                GLib.idle_add(self.msg_lbl.set_text, f"挂断失败: {e}")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def on_toggle_speaker(self, btn):
+        self.speaker_on = btn.get_active()
+        mode = "speaker" if self.speaker_on else "earpiece"
+        btn.set_label("🔊 免提已开" if self.speaker_on else "👂 听筒模式")
+        subprocess.Popen(["/usr/local/bin/thor-callaudio", mode])
+
+    def on_toggle_mute(self, btn):
+        self.mic_muted = btn.get_active()
+        cmd = "mute" if self.mic_muted else "unmute"
+        btn.set_label("🔇 已静音" if self.mic_muted else "🎙 静音")
+        subprocess.Popen(["/usr/local/bin/thor-callaudio", cmd])
+
+    def on_volume_changed(self, scale):
+        pct = int(scale.get_value())
+        args = ["/usr/local/bin/thor-callaudio", "vol", str(pct)]
+        if self.speaker_on:
+            args.append("speaker")
+        subprocess.Popen(args)
+
+    def refresh_history(self):
+        for child in self.hist_list.get_children():
+            self.hist_list.remove(child)
+        items = load_call_history()
+        if not items:
+            lbl = Gtk.Label(label="暂无通话记录")
+            lbl.set_margin_top(20)
+            self.hist_list.add(lbl)
+        else:
+            for it in items:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row.set_border_width(8)
+                dur = it.get("duration", 0)
+                dur_txt = f"{dur // 60}:{dur % 60:02d}" if dur > 0 else "未接通"
+                info = Gtk.Label(label=f"{it.get('direction', '')}  {it.get('number', '')}\n{it.get('time', '')}  ({dur_txt})")
+                info.set_xalign(0)
+                row.pack_start(info, True, True, 0)
+                b = Gtk.Button(label="回拨")
+                num = it.get("number", "")
+                b.connect("clicked", lambda _w, n=num: (self.num_entry.set_text(n), self.notebook.set_current_page(0), self.on_dial()))
+                row.pack_end(b, False, False, 0)
+                self.hist_list.add(row)
+        self.hist_list.show_all()
+
+    def on_clear_history(self, _btn):
+        save_call_history([])
+        self.refresh_history()
+
+
+if __name__ == "__main__":
+    win = PhoneApp()
+    win.connect("destroy", Gtk.main_quit)
+    Gtk.main()

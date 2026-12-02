@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Background desktop notifier & ringer for incoming calls and SMS on thor."""
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from gi.repository import Gio, GLib
+
+MM = "org.freedesktop.ModemManager1"
+VOICE_IFACE = "org.freedesktop.ModemManager1.Modem.Voice"
+CALL_IFACE = "org.freedesktop.ModemManager1.Call"
+MSG_IFACE = "org.freedesktop.ModemManager1.Modem.Messaging"
+SMS_IFACE = "org.freedesktop.ModemManager1.Sms"
+
+RING_WAV = "/usr/share/sounds/thor/ringtone.wav"
+SMS_WAV = "/usr/share/sounds/thor/sms-tone.wav"
+DATA_DIR = os.path.expanduser("~/.local/share/thor-telephony")
+SMS_STORE = os.path.join(DATA_DIR, "sms.json")
+
+
+class TelephonyNotifier:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.ring_stop = threading.Event()
+        self.ring_proc = None
+        self.ring_thread = None
+        self.ringing_calls = set()
+
+        self.bus.signal_subscribe(MM, VOICE_IFACE, "CallAdded", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_call_added)
+        self.bus.signal_subscribe(MM, CALL_IFACE, "StateChanged", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_call_state_changed)
+        self.bus.signal_subscribe(MM, VOICE_IFACE, "CallDeleted", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_call_deleted)
+        self.bus.signal_subscribe(MM, MSG_IFACE, "Added", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_sms_added)
+
+    def _play_once(self, wav):
+        if not os.path.exists(wav):
+            return
+        try:
+            subprocess.run(["amixer", "-q", "-c", "XIAOMITHOR", "cset",
+                            "name=TERTIARY_TDM_RX_0 Audio Mixer MultiMedia1", "1"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["aplay", "-q", "-D", "hw:XIAOMITHOR,0", wav],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+
+    def start_ringing(self):
+        if self.ring_thread and self.ring_thread.is_alive():
+            return
+        self.ring_stop.clear()
+
+        def loop():
+            subprocess.run(["amixer", "-q", "-c", "XIAOMITHOR", "cset",
+                            "name=TERTIARY_TDM_RX_0 Audio Mixer MultiMedia1", "1"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["/usr/local/bin/thor-callaudio", "media"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while not self.ring_stop.is_set():
+                if not os.path.exists(RING_WAV):
+                    time.sleep(1)
+                    continue
+                self.ring_proc = subprocess.Popen(
+                    ["aplay", "-q", "-D", "hw:XIAOMITHOR,0", RING_WAV],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                while self.ring_proc.poll() is None:
+                    if self.ring_stop.is_set():
+                        self.ring_proc.terminate()
+                        break
+                    time.sleep(0.05)
+                if self.ring_stop.wait(1.0):
+                    break
+            self.ring_proc = None
+
+        self.ring_thread = threading.Thread(target=loop, daemon=True)
+        self.ring_thread.start()
+
+    def stop_ringing(self):
+        self.ring_stop.set()
+        if self.ring_proc and self.ring_proc.poll() is None:
+            try:
+                self.ring_proc.terminate()
+            except Exception:
+                pass
+
+    def _call_props(self, path):
+        try:
+            return self.bus.call_sync(
+                MM, path, "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", (CALL_IFACE,)), GLib.VariantType("(a{sv})"),
+                Gio.DBusCallFlags.NONE, 2000, None
+            ).unpack()[0]
+        except Exception:
+            return {}
+
+    def on_call_added(self, conn, sender, path, iface, sig, params):
+        cp = params.unpack()[0]
+        props = self._call_props(cp)
+        state = props.get("State", 0)
+        number = props.get("Number", "未知号码")
+        if state == 3:  # RINGING_IN
+            self.ringing_calls.add(cp)
+            self.start_ringing()
+            subprocess.Popen(["notify-send", "-u", "critical", "来电", f"{number} 正在呼叫..."])
+            subprocess.Popen(["/usr/local/bin/thor-phone-ui"])
+
+    def on_call_state_changed(self, conn, sender, path, iface, sig, params):
+        old, new, reason = params.unpack()
+        if new == 3:
+            self.ringing_calls.add(path)
+            self.start_ringing()
+        else:
+            self.ringing_calls.discard(path)
+            if not self.ringing_calls:
+                self.stop_ringing()
+
+    def on_call_deleted(self, conn, sender, path, iface, sig, params):
+        cp = params.unpack()[0]
+        self.ringing_calls.discard(cp)
+        if not self.ringing_calls:
+            self.stop_ringing()
+
+    def on_sms_added(self, conn, sender, path, iface, sig, params):
+        sms_path, received = params.unpack()
+        if not received:
+            return
+
+        def worker():
+            time.sleep(0.3)
+            try:
+                props = self.bus.call_sync(
+                    MM, sms_path, "org.freedesktop.DBus.Properties", "GetAll",
+                    GLib.Variant("(s)", (SMS_IFACE,)), GLib.VariantType("(a{sv})"),
+                    Gio.DBusCallFlags.NONE, 3000, None
+                ).unpack()[0]
+                num = props.get("Number", "未知号码")
+                txt = props.get("Text", "")
+                ts = props.get("Timestamp", "") or time.strftime("%Y-%m-%dT%H:%M:%S+08")
+                # Persist immediately
+                os.makedirs(DATA_DIR, exist_ok=True)
+                try:
+                    items = json.load(open(SMS_STORE, "r", encoding="utf-8"))
+                except Exception:
+                    items = []
+                mid = f"{num}|{ts}|{txt[:40]}"
+                if not any(x.get("id") == mid for x in items):
+                    items.insert(0, {
+                        "id": mid, "path": sms_path, "number": num,
+                        "text": txt, "timestamp": ts, "direction": "in",
+                    })
+                    with open(SMS_STORE, "w", encoding="utf-8") as f:
+                        json.dump(items[:500], f, ensure_ascii=False, indent=2)
+                subprocess.Popen(["notify-send", f"新短信: {num}", txt])
+                if not self.ringing_calls:
+                    self._play_once(SMS_WAV)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+
+if __name__ == "__main__":
+    n = TelephonyNotifier()
+    loop = GLib.MainLoop()
+    signal.signal(signal.SIGTERM, lambda *_: (n.stop_ringing(), loop.quit()))
+    signal.signal(signal.SIGINT, lambda *_: (n.stop_ringing(), loop.quit()))
+    loop.run()

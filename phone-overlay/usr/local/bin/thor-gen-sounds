@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Generate clean 48kHz stereo PCM WAV ringtone and SMS notification chime."""
+import math
+import os
+import struct
+import wave
+
+OUT_DIR = "/usr/share/sounds/thor"
+RATE = 48000
+
+
+def write_wav(path, samples):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        frames = bytearray()
+        for s in samples:
+            v = max(-32767, min(32767, int(s * 32767)))
+            frames += struct.pack("<hh", v, v)
+        w.writeframes(bytes(frames))
+
+
+def tone(freqs, dur, amp=0.35):
+    n = int(RATE * dur)
+    out = []
+    for i in range(n):
+        t = i / RATE
+        env = min(1.0, i / 400.0, (n - i) / 800.0)
+        val = sum(math.sin(2 * math.pi * f * t) for f in freqs) / len(freqs)
+        out.append(val * amp * env)
+    return out
+
+
+def silence(dur):
+    return [0.0] * int(RATE * dur)
+
+
+if __name__ == "__main__":
+    # Pleasant phone ringtone (two-chord arpeggio)
+    ring = (
+        tone([523.25, 659.25], 0.18, 0.4) + silence(0.05) +
+        tone([659.25, 783.99], 0.18, 0.4) + silence(0.05) +
+        tone([783.99, 1046.5], 0.30, 0.4) + silence(0.15) +
+        tone([659.25, 783.99], 0.18, 0.35) + silence(0.05) +
+        tone([783.99, 1046.5], 0.32, 0.4)
+    )
+    write_wav(os.path.join(OUT_DIR, "ringtone.wav"), ring)
+
+    # Short SMS chime (two bright notes)
+    sms = (
+        tone([880.0, 1318.5], 0.12, 0.35) + silence(0.03) +
+        tone([1174.66, 1760.0], 0.22, 0.35)
+    )
+    write_wav(os.path.join(OUT_DIR, "sms-tone.wav"), sms)
+    print(f"Generated {OUT_DIR}/ringtone.wav and {OUT_DIR}/sms-tone.wav")

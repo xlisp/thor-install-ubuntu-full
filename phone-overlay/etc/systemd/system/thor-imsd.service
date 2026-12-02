@@ -1,0 +1,14 @@
+[Unit]
+Description=Xiaomi 12S Ultra (thor) QMI IMS Data Service (VoLTE/VoNR)
+After=ModemManager.service
+Before=rmtfs.service
+Wants=ModemManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/thor-imsd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

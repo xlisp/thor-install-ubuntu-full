@@ -1,0 +1,11 @@
+[Unit]
+Description=Xiaomi 12S Ultra (thor) CS35L41 speaker protection calibration
+After=thor-hw-bringup.service sound.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/thor-speaker-protection
+
+[Install]
+WantedBy=multi-user.target

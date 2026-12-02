@@ -37,15 +37,23 @@ class TelephonyNotifier:
         self.bus.signal_subscribe(MM, MSG_IFACE, "Added", None, None,
                                   Gio.DBusSignalFlags.NONE, self.on_sms_added)
 
+    def _play_cmd(self, wav):
+        if os.path.exists("/usr/bin/pw-play") and os.environ.get("XDG_RUNTIME_DIR"):
+            return ["pw-play", wav]
+        return ["aplay", "-q", "-D", "hw:XIAOMITHOR,0", wav]
+
     def _play_once(self, wav):
         if not os.path.exists(wav):
             return
         try:
-            subprocess.run(["amixer", "-q", "-c", "XIAOMITHOR", "cset",
-                            "name=TERTIARY_TDM_RX_0 Audio Mixer MultiMedia1", "1"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["aplay", "-q", "-D", "hw:XIAOMITHOR,0", wav],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            r = subprocess.run(self._play_cmd(wav),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if r.returncode != 0:
+                subprocess.run(["amixer", "-q", "-c", "XIAOMITHOR", "cset",
+                                "name=TERTIARY_TDM_RX_0 Audio Mixer MultiMedia1", "1"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["aplay", "-q", "-D", "hw:XIAOMITHOR,0", wav],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         except Exception:
             pass
 
@@ -55,9 +63,6 @@ class TelephonyNotifier:
         self.ring_stop.clear()
 
         def loop():
-            subprocess.run(["amixer", "-q", "-c", "XIAOMITHOR", "cset",
-                            "name=TERTIARY_TDM_RX_0 Audio Mixer MultiMedia1", "1"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run(["/usr/local/bin/thor-callaudio", "media"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             while not self.ring_stop.is_set():
@@ -65,7 +70,7 @@ class TelephonyNotifier:
                     time.sleep(1)
                     continue
                 self.ring_proc = subprocess.Popen(
-                    ["aplay", "-q", "-D", "hw:XIAOMITHOR,0", RING_WAV],
+                    self._play_cmd(RING_WAV),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                 )
                 while self.ring_proc.poll() is None:

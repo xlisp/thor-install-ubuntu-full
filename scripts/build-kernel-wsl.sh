@@ -46,6 +46,9 @@ cp "$REPO/output/sm8475-xiaomi-thor.dts" "$SRC/arch/arm64/boot/dts/qcom/sm8475-x
 cp "$REPO/output/panel-xiaomi-l1-38-0c-0a.c" "$SRC/drivers/gpu/drm/panel/panel-xiaomi-l1-38-0c-0a.c"
 [ -f "$REPO/output/patches/dsi_host.c" ] && cp "$REPO/output/patches/dsi_host.c" "$SRC/drivers/gpu/drm/msm/dsi/dsi_host.c"
 [ -f "$REPO/output/patches/dsi_phy_7nm.c" ] && cp "$REPO/output/patches/dsi_phy_7nm.c" "$SRC/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c"
+if [ -f "$REPO/output/patches/sc8280xp-thor-dual-mic.patch" ] && ! grep -q '"xiaomi,thor"' "$SRC/sound/soc/qcom/sc8280xp.c"; then
+    patch -d "$SRC" -p1 < "$REPO/output/patches/sc8280xp-thor-dual-mic.patch"
+fi
 grep -q "sm8475-xiaomi-thor.dtb" "$SRC/arch/arm64/boot/dts/qcom/Makefile" || \
     echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-thor.dtb' >> "$SRC/arch/arm64/boot/dts/qcom/Makefile"
 

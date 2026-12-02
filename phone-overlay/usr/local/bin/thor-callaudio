@@ -5,8 +5,8 @@ import subprocess
 import sys
 
 CARD = "XIAOMITHOR"
-EARPIECE = [("B Digital PCM Volume", "0"), ("T Analog PCM Volume", "0"),
-            ("B Analog PCM Volume", "0"), ("T Digital PCM Volume", "769"),
+EARPIECE = [("B Digital PCM Volume", "0"), ("T Analog PCM Volume", "12"),
+            ("B Analog PCM Volume", "0"), ("T Digital PCM Volume", "817"),
             ("Top MUX", "Earpiece")]
 SPEAKER_CALL = [("Top MUX", "Speaker"), ("T Digital PCM Volume", "817"),
                 ("B Digital PCM Volume", "817"), ("T Analog PCM Volume", "17"),

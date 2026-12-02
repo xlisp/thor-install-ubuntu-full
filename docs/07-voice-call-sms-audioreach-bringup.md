@@ -91,8 +91,8 @@ flowchart LR
 
 | 镜像文件 | 大小 | SHA-256 | 说明 |
 | --- | --- | --- | --- |
-| `output/boot-full.img` | 74,354,688 B | `0c76fc648139448a36b8af401505cfc9f21032fc29dcb52390f8e8bea8e52680` | `7.2.10-thor #3`（全内建 GPU/OLED + OTG + 5G + QDSP6/AudioReach + Simple-MUX） |
-| `output/vendor_boot-full-drm.img` | 1,200,128 B | `0461c5e728a13a8c8dc060942cdeb55bee2c16c72d196dab30e7669dfc844b85` | 新版 DTB（新增 TLMM 52 `top_out_mux` 听筒/外放切换） |
+| `output/boot-full.img` | 74,354,688 B | `bfe41ddaf0e9ad23eea168ef32f4799c3d52f39998ad069afda6c9cdcc52aa45` | `7.2.10-thor #4`（全内建 GPU/OLED + OTG + 5G + QDSP6/AudioReach + Simple-MUX + `xiaomi,thor` 双麦立体声 `TX_CODEC_DMA_TX_3`） |
+| `output/vendor_boot-full-drm.img` | 1,200,128 B | `446d19069f7ecd1eb42e411c718cb04da67657d51b752ba7a397b1660af1d093` | 新版 DTB（TLMM 52 `top_out_mux` + `wcd_tx` `tx-port-mapping = <1 2 3 3>` 双通道无冲突 SoundWire 麦克风） |
 | `output/boot-full-5g-backup.img` | 73,490,432 B | `241d9e92f8529108223834655bc154537ca05ad71d63c1fd2b37c08aaa46a08e` | 升级前 5G 内核备份 |
 | `output/vendor_boot-full-drm-5g-backup.img` | 1,200,128 B | `ca547cb90b2e6bcf5f7b3228eb5cea4fdb0868954b2e9a6839637d5b61ab62df` | 升级前 DTB 备份 |
 
@@ -134,3 +134,36 @@ flowchart LR
      qcom-apm: graph 56 open: 1 sub-graphs, 2 modules, 2 connections
      ```
 4. **长时稳定性**：连续运行 **7 小时 51 分钟** 后复检，5G NR SA、VoNR IMS 注册、全部 7 个底层 systemd 服务零掉线、零重启。
+
+---
+
+## 6. 通话音质沙哑与桌面 SMPlayer 无声的 3 个深层根因与修复
+
+首次通话测试时，双方反馈「听筒/对方都像收音机一样沙沙响、听不清」，且桌面 SMPlayer 播放视频无声。逐层仪器化排查后定位并根治了 3 个独立根因：
+
+### 6.1 WCD938x 双麦 SoundWire 总线冲突（~60 dB 白噪声底噪）+ `sc8280xp` 单声道钳位
+- **现象**：同时开启 `ADC1`（底部麦 AMIC1）与 `ADC4`（顶部麦 AMIC5）时，录音左声道出现高达 `diff_rms = 8622.5`（`SNR = -6.7 dB`）的完全不相关高频白噪声，右声道 `AMIC5` 完全为 `0.0`；关闭 `ADC4` 单开 `ADC1` 后底噪瞬间骤降近 60 dB（`diff_rms = 8.1`）。
+- **根因**：
+  1. 原设备树沿用 `diting` 的 `qcom,tx-port-mapping = <1 1 2 3>`，导致 WCD938x 的 `DP1`（ADC1/2）与 `DP2`（ADC3/4）同时被分配到 SoundWire Master Port 1 的同一数据通道（`Lane 1, Offset 0`），产生硬件总线冲突；
+  2. `sound/soc/qcom/sc8280xp.c` 的 `TX_CODEC_DMA_TX_3` 立体声保护仅白名单了 `xiaomi,diting`，导致 `xiaomi,thor` 在语音通话时被压成单声道。
+- **修复**：
+  - 在 [output/sm8475-xiaomi-thor.dts](../output/sm8475-xiaomi-thor.dts) 中将 `wcd_tx` 改为 `qcom,tx-port-mapping = <1 2 3 3>`（`DP1` 走 Lane 1 → `SWR_MIC0`，`DP2` 走 Lane 2 → `SWR_MIC5`），并补充 `TX SWR_INPUT5 -> ADC4_OUTPUT` 路由；
+  - 在 [output/patches/sc8280xp-thor-dual-mic.patch](../output/patches/sc8280xp-thor-dual-mic.patch) 中为 `xiaomi,thor` 保持 `TX_CODEC_DMA_TX_3` 双声道；
+  - UCM2 `HiFi.conf` 与 `thor-voice-call` 将 `TX SMIC MUX1` 改为 `SWR_MIC5`。
+- **实测对比**：双麦同时录音底噪降至 `L: drms=34.5 / R: drms=13.9`，1 kHz 声学信噪比双双恢复正常（`L: +15.9 dB`、`R: +12.7 dB`），通话期间 `DP1`（Lane 1）与 `DP2`（Lane 2）零冲突。
+
+### 6.2 `Forte_acdb_cal.acdb` 缺少 `NETWORK=LTE` 校准键、音量衰减与回声参考通道数不匹配
+- **根因**：解析本机 `cal_b0000044.p`（RX DevPP）与 `cal_b00000b1.p`（TX DevPP）发现：
+  1. Fortemedia RX（`0x41c2` / `0x1000ff51`）和 TX（`0x41ff` / `0x1000ff50`）各有 20 组按 `SR + NETWORK` 索引的校准表，原 `voice-tplg.py` 未传 `VCPM_CAL_KEY_ID_NETWORK`（`0x080011B5 = 0x080011BA` LTE），导致两端核心算法均在未校准态运行；
+  2. `0x41d4` RX 音量表共 11 档（`0..10`），其中 **`0` 为最大音量 `0.0 dB`（`0x2000`）**，原 `VOLUME_LEVEL = 4` 实际衰减了 `-9.0 dB`；同时 `thor` 原厂 `mixer_paths_overlay_static.xml` 听筒增益为 `T Analog PCM Volume = 12, T Digital PCM Volume = 817`（此前仅设 `0 / 769`）；
+  3. 回声参考 MFC `0x4447` 在本机 ACDB 中要求单声道（`01003000`），原脚本传了 `ffff`。
+- **修复**：更新 [scripts/thor-voice-tplg.py](../scripts/thor-voice-tplg.py)（传入 `NETWORK=LTE`、`VOLUME_LEVEL=0`、`0x4447` 1ch）重编 `XIAOMI-THOR-tplg.bin`，并将 `thor-callaudio` / `thor-voice-call` 听筒默认电平对齐原厂 `817 / 12`。
+
+### 6.3 桌面 SMPlayer / PipeWire 开机 `Dummy Output` 与来电功放抢占 `-110`
+- **根因**：
+  1. PipeWire `spa-acp` 探测 UCM2 `HiFi` Profile 时会同时试探 `hw:0,0` 与 `hw:0,1`；开机瞬间 `MultiMedia1`/`MultiMedia2` 路由尚未打开且 CS35L41 正在加载 DSP1 固件，导致 PipeWire 丢弃 `HiFi` Profile 退化为 `Dummy Output`（SMPlayer/mpv 无声）；
+  2. 若媒体播放刚结束（PipeWire 仍在 5 秒挂起窗口内占用 `hw:0,0`）即发起或接听通话，直接切走 `MultiMedia1` 会触发 `cs35l41: Enable(1) failed: -110`。
+- **修复**：
+  - `thor-speaker-protection` 加载完保护固件后即打开默认 `MultiMedia1`/`MultiMedia2` 与双麦路由再生成 `/run/thor/amp-media`；
+  - 新增用户级 systemd drop-in [phone-overlay/etc/systemd/user/wireplumber.service.d/10-thor-wait-audio.conf](../phone-overlay/etc/systemd/user/wireplumber.service.d/10-thor-wait-audio.conf) 等待 `/run/thor/amp-media` 就绪后再启动 WirePlumber；
+  - `thor-voice-call` 在通话开始前自动将 PipeWire `XIAOMITHOR` 设备切为 `off` 释放 `hw:0,0`/`hw:0,1`，通话结束后自动切回 `HiFi`；`thor-telephony-notify` 优先使用 `pw-play` 播放铃声与短信提示音。

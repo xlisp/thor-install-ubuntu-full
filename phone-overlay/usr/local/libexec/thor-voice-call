@@ -1,9 +1,12 @@
 #!/usr/bin/python3 -I
 """Start the Xiaomi 12S Ultra (thor) voice call audio path while ModemManager has a call."""
+import json
 import os
+import pwd
 import signal
 import subprocess
 import sys
+import time
 
 from gi.repository import Gio, GLib
 try:
@@ -33,12 +36,12 @@ MIC_SETUP = [
     ("ADC4 Switch", "1"), ("TX3 MODE", "ADC_NORMAL"), ("ADC4 Volume", "8"),
     ("TX DEC0 MUX", "SWR_MIC"), ("TX SMIC MUX0", "SWR_MIC0"),
     ("TX_AIF1_CAP Mixer DEC0", "1"), ("TX_DEC0 Volume", "84"),
-    ("TX DEC1 MUX", "SWR_MIC"), ("TX SMIC MUX1", "SWR_MIC1"),
+    ("TX DEC1 MUX", "SWR_MIC"), ("TX SMIC MUX1", "SWR_MIC5"),
     ("TX_AIF1_CAP Mixer DEC1", "1"), ("TX_DEC1 Volume", "84"),
 ]
 EARPIECE_DEFAULT = [
-    ("B Digital PCM Volume", "0"), ("T Analog PCM Volume", "0"),
-    ("B Analog PCM Volume", "0"), ("T Digital PCM Volume", "769"),
+    ("B Digital PCM Volume", "0"), ("T Analog PCM Volume", "12"),
+    ("B Analog PCM Volume", "0"), ("T Digital PCM Volume", "817"),
     ("Top MUX", "Earpiece"),
 ]
 
@@ -78,6 +81,33 @@ def amixer_get(name):
     return None
 
 
+def pw_set_profile(profile_name):
+    """Switch PipeWire XIAOMITHOR card profile ('off' before call, 'HiFi' after)."""
+    try:
+        pw = pwd.getpwuid(1000)
+        rt = "/run/user/1000"
+        if not os.path.exists(f"{rt}/pipewire-0"):
+            return
+        env = {"XDG_RUNTIME_DIR": rt, "HOME": pw.pw_dir, "PATH": "/usr/bin:/bin"}
+        r = subprocess.run(["pw-dump"], env=env, user=1000, group=pw.pw_gid,
+                           capture_output=True, text=True, timeout=3)
+        if r.returncode != 0:
+            return
+        for obj in json.loads(r.stdout):
+            if (obj.get("type") == "PipeWire:Interface:Device" and
+                    obj.get("info", {}).get("props", {}).get("alsa.id") == CARD):
+                dev_id = obj["id"]
+                for prof in obj["info"].get("params", {}).get("EnumProfile", []):
+                    if prof.get("name") == profile_name:
+                        subprocess.run(["wpctl", "set-profile", str(dev_id), str(prof["index"])],
+                                       env=env, user=1000, group=pw.pw_gid,
+                                       capture_output=True, timeout=3)
+                        log(f"pipewire: device {dev_id} -> {profile_name}")
+                        return
+    except Exception as e:
+        log(f"pipewire profile {profile_name} skipped: {e}")
+
+
 class VoiceCall:
     def __init__(self, bus):
         self.bus = bus
@@ -92,6 +122,8 @@ class VoiceCall:
         if self.pcm or self.retry:
             return
         log("call audio: start")
+        pw_set_profile("off")
+        time.sleep(0.15)
         self.media_route = amixer_get(MEDIA_ROUTE)
         amixer_set(MEDIA_ROUTE, "0")
         for name, value in EARPIECE_DEFAULT + MIC_SETUP + VOICE_ROUTES:
@@ -116,9 +148,13 @@ class VoiceCall:
     def restore_routes(self):
         for name, _ in VOICE_ROUTES:
             amixer_set(name, "0")
+        amixer_set("MultiMedia2 Mixer TX_CODEC_DMA_TX_3", "1")
         for name, value in amp_media():
             amixer_set(name, value)
         amixer_set(MEDIA_ROUTE, self.media_route or "1")
+        pw_set_profile("HiFi")
+        for name, value in amp_media():
+            amixer_set(name, value)
 
     def pcm_exited(self, pid, status):
         GLib.spawn_close_pid(pid)

@@ -48,5 +48,28 @@ for amp in "T $1" "B $2"; do
 	set_ctl "$1 PCM Source" DSP
 	echo "$1: protection firmware with calibrated R $2 ($(awk "BEGIN{printf \"%.2f\", $2 * 5.857 / 8192}") ohm)"
 done
+# Enable default HiFi playback & dual-mic capture routes before writing
+# /run/thor/amp-media so PipeWire/WirePlumber UCM2 probing succeeds on boot.
+set_ctl "TERTIARY_TDM_RX_0 Audio Mixer MultiMedia1" 1 || true
+set_ctl "MultiMedia2 Mixer TX_CODEC_DMA_TX_3" 1 || true
+set_ctl "ADC1_MIXER Switch" 1 || true
+set_ctl "ADC1 Switch" 1 || true
+set_ctl "TX0 MODE" ADC_NORMAL || true
+set_ctl "ADC1 Volume" 8 || true
+set_ctl "ADC4_MIXER Switch" 1 || true
+set_ctl "HDR34 MUX" NO_HDR34 || true
+set_ctl "ADC4 MUX" INP5 || true
+set_ctl "ADC4 Switch" 1 || true
+set_ctl "TX3 MODE" ADC_NORMAL || true
+set_ctl "ADC4 Volume" 8 || true
+set_ctl "TX DEC0 MUX" SWR_MIC || true
+set_ctl "TX SMIC MUX0" SWR_MIC0 || true
+set_ctl "TX_AIF1_CAP Mixer DEC0" 1 || true
+set_ctl "TX_DEC0 Volume" 84 || true
+set_ctl "TX DEC1 MUX" SWR_MIC || true
+set_ctl "TX SMIC MUX1" SWR_MIC5 || true
+set_ctl "TX_AIF1_CAP Mixer DEC1" 1 || true
+set_ctl "TX_DEC1 Volume" 84 || true
+
 media_levels 817 17
 echo "media level: digital 817 (0 dB), analog gain 17"

@@ -1,0 +1,5 @@
+# Keep the locally patched ModemManager (upstream netlink use-after-free fix
+# 9317cbc4 in src/mm-netlink.c:242) until Ubuntu ships a fixed archive version.
+Package: modemmanager libmm-glib0
+Pin: version *thor*
+Pin-Priority: 1001

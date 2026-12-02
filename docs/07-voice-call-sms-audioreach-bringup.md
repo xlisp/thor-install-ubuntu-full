@@ -167,3 +167,12 @@ flowchart LR
   - `thor-speaker-protection` 加载完保护固件后即打开默认 `MultiMedia1`/`MultiMedia2` 与双麦路由再生成 `/run/thor/amp-media`；
   - 新增用户级 systemd drop-in [phone-overlay/etc/systemd/user/wireplumber.service.d/10-thor-wait-audio.conf](../phone-overlay/etc/systemd/user/wireplumber.service.d/10-thor-wait-audio.conf) 等待 `/run/thor/amp-media` 就绪后再启动 WirePlumber；
   - `thor-voice-call` 在通话开始前自动将 PipeWire `XIAOMITHOR` 设备切为 `off` 释放 `hw:0,0`/`hw:0,1`，通话结束后自动切回 `HiFi`；`thor-telephony-notify` 优先使用 `pw-play` 播放铃声与短信提示音。
+
+### 6.4 呼入提示“无法接通”的根因：`ModemManager 1.25.95` Netlink UAF 崩溃 + `thor-imsd` 断连未上报
+- **根因**：
+  1. Ubuntu 26.04 仓库自带的 `modemmanager 1.25.95-1ubuntu1` 存在上游已知 `src/mm-netlink.c:242` use-after-free 漏洞（`transaction_complete()` 在释放 `tr` 后仍调用 `tr->completion_fn`），每次 5G↔4G 切换或重建 `qmapmux0.x` 时直接 `SIGSEGV`，连带销毁 IMS Bearer；
+  2. 原版 `thor-imsd` 在收到基带 `STOP_CONNECTION`（`0x0021`）后仅回了 response，未补发 `IMSD_CONNECTION_CHANGED`（`addr=None` 断连指示），且未监控 IMS Bearer 远端消失，导致基带一直以为旧连接未释放、不再发送新的 `START_CONNECTION`，从而呼入提示“无法接通”。
+- **修复**：
+  - 在手机端拉取源码打入上游补丁 [output/patches/modemmanager-netlink-uaf.patch](../output/patches/modemmanager-netlink-uaf.patch)（commit `9317cbc4`），编译安装 `modemmanager 1.25.95-1ubuntu1thor1` 与 `libmm-glib0`，并通过 [phone-overlay/etc/apt/preferences.d/modemmanager-thor.pref](../phone-overlay/etc/apt/preferences.d/modemmanager-thor.pref) 与 [phone-overlay/etc/systemd/system/ModemManager.service.d/10-thor-modemmanager.conf](../phone-overlay/etc/systemd/system/ModemManager.service.d/10-thor-modemmanager.conf) 锁定版本并启用 `--test-quick-suspend-resume`；
+  - 更新 [phone-overlay/usr/local/sbin/thor-imsd](../phone-overlay/usr/local/sbin/thor-imsd)：在 `STOP_CONNECTION` 后主动回发 `CONNECTION_CHANGED (disconnected)`，并新增 8 秒周期 IMS Bearer 看门狗自动通知基带重建。
+- **实测验证**：整机冷启动 + 射频 `low-power → online` 切换压力测试下，`ModemManager` **零崩溃**，`thor-imsd` 3 秒内自动完成 `STOP_CONNECTION → START_CONNECTION` 并同时保持 `ims`（profile 2 IPv6）与 `cbnet` 双 Bearer 在线，IMSA 注册状态 `2 (Registered)`、`VoIP/SMS = 2 (FULL)`，`10099` 3 秒内接通。

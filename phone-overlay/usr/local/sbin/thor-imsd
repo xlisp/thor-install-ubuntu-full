@@ -314,21 +314,24 @@ class IMSDServer:
             with self.lock:
                 self.clients.add((node, port))
                 info = self.conns.pop(local_id, None)
-            if info and info.get("bid"):
-                mid, bid = info["mid"], info["bid"]
-                threading.Thread(
-                    target=lambda: (
-                        run_mmcli(["-b", bid, "--disconnect"], timeout=10),
-                        run_mmcli(["-m", mid, f"--delete-bearer={bid}"], timeout=10),
-                    ),
-                    daemon=True,
-                ).start()
             resp = encode_qmi(QMI_RESPONSE, txn, IMSD_STOP_CONNECTION, [
                 (0x02, struct.pack("<HH", 0, 0)),
                 (0x10, struct.pack("<B", 0xFA)),
                 (0x11, struct.pack("<I", unkecho)),
             ])
             self.send_raw(node, port, resp)
+
+            def _stop_worker(info_copy, lid):
+                if info_copy and info_copy.get("bid"):
+                    mid, bid = info_copy["mid"], info_copy["bid"]
+                    run_mmcli(["-b", bid, "--disconnect"], timeout=10)
+                    run_mmcli(["-m", mid, f"--delete-bearer={bid}"], timeout=10)
+                orig = info_copy["orig_conn"] if info_copy else 100
+                sub = info_copy["sub_id"] if info_copy else 1
+                fam = info_copy["ip_fam"] if info_copy else IMSD_AF_IPV6
+                self.send_indication(lid, orig, sub, fam, None)
+
+            threading.Thread(target=_stop_worker, args=(info, local_id), daemon=True).start()
 
         else:
             log(f"NO_OP msg_id={msg_id:#x} from ({node},{port})")
@@ -337,7 +340,27 @@ class IMSDServer:
             ])
             self.send_raw(node, port, resp)
 
+    def _bearer_watchdog(self):
+        """Detect remote IMS bearer loss (e.g. ModemManager restart or RAT drop) and notify MPSS."""
+        while self.running:
+            time.sleep(8.0)
+            with self.lock:
+                items = [(lid, dict(info)) for lid, info in self.conns.items() if info.get("bid") and info.get("addr")]
+            for lid, info in items:
+                rc, bout, _ = run_mmcli(["-b", info["bid"]], timeout=5)
+                alive = (rc == 0 and bool(re.search(r"connected:\s*yes", bout)))
+                if not alive:
+                    log(f"Watchdog: IMS bearer {info['bid']} (local={lid}) disappeared! Notifying MPSS")
+                    with self.lock:
+                        cur = self.conns.get(lid)
+                        if cur and cur.get("bid") == info["bid"]:
+                            self.conns.pop(lid, None)
+                        else:
+                            continue
+                    self.send_indication(lid, info["orig_conn"], info["sub_id"], info["ip_fam"], None)
+
     def serve(self):
+        threading.Thread(target=self._bearer_watchdog, daemon=True).start()
         buf = ctypes.create_string_buffer(65536)
         node = ctypes.c_uint32()
         port = ctypes.c_uint32()

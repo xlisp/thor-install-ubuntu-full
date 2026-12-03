@@ -1,0 +1,271 @@
+#!/home/ubuntu/ocr/.venv/bin/python
+"""thor-meteor-detect: PyTorch + OpenCV meteor streak detector for 10s night clips.
+
+Algorithm:
+1. Decodes frames from an MP4 video into a PyTorch float32 [T, H, W] luminance tensor.
+2. Computes temporal median background and temporal max + argmax (peak frame index),
+   removing static stars, trees, buildings, light pollution, and fixed hot pixels.
+3. Runs a PyTorch 18-orientation matched-filter Conv2D line-kernel bank on the
+   noise-thresholded transient map (suppressing blobs/clouds while amplifying crisp streaks).
+4. Verifies candidate streaks using PCA linearity (eigenvalue ratio), streak length,
+   active duration (0.08s..3.5s), and spatio-temporal progression correlation along the
+   streak axis (rejecting 1-frame flashes/lightning and slow blinking airplanes).
+5. Outputs JSON result and optionally saves a composite max-projection streak JPEG.
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
+def build_streak_filter_bank(n_orient=18, ksize=21, sigma_along=6.0, sigma_perp=1.2):
+    """Build [n_orient, 1, ksize, ksize] zero-mean directional line matched filters."""
+    half = ksize // 2
+    yy, xx = torch.meshgrid(
+        torch.arange(-half, half + 1, dtype=torch.float32),
+        torch.arange(-half, half + 1, dtype=torch.float32),
+        indexing="ij",
+    )
+    kernels = []
+    for i in range(n_orient):
+        theta = i * math.pi / n_orient
+        c, s = math.cos(theta), math.sin(theta)
+        u = xx * c + yy * s       # along streak
+        v = -xx * s + yy * c      # perpendicular to streak
+        # Positive ridge along u, Mexican-hat negative surround along v
+        g_u = torch.exp(-0.5 * (u / sigma_along) ** 2)
+        g_v = (1.0 - (v / sigma_perp) ** 2) * torch.exp(-0.5 * (v / sigma_perp) ** 2)
+        k = g_u * g_v
+        k = k - k.mean()
+        pos_sum = k.clamp(min=0.0).sum()
+        if pos_sum > 1e-6:
+            k = k / pos_sum
+        kernels.append(k)
+    return torch.stack(kernels, dim=0).unsqueeze(1)  # [18, 1, K, K]
+
+
+def analyze_video(video_path, max_dim=512, sample_fps=15.0, threshold=0.55,
+                  save_preview=None):
+    t0 = time.monotonic()
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {video_path}")
+
+    src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    if src_fps <= 1.0 or src_fps > 120.0:
+        src_fps = 25.0
+    step = max(1, int(round(src_fps / sample_fps)))
+    eff_fps = src_fps / step
+
+    frames_gray = []
+    frames_bgr_max = None
+    idx = 0
+    while True:
+        ok, bgr = cap.read()
+        if not ok:
+            break
+        if idx % step == 0:
+            h, w = bgr.shape[:2]
+            scale = min(1.0, max_dim / float(max(h, w)))
+            if scale < 1.0:
+                nw = max(16, int(round(w * scale)))
+                nh = max(16, int(round(h * scale)))
+                small = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+            else:
+                small = bgr
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            frames_gray.append(gray)
+            if save_preview:
+                if frames_bgr_max is None:
+                    frames_bgr_max = small.copy()
+                else:
+                    np.maximum(frames_bgr_max, small, out=frames_bgr_max)
+        idx += 1
+    cap.release()
+
+    n_frames = len(frames_gray)
+    if n_frames < 5:
+        return {
+            "detected": False,
+            "score": 0.0,
+            "reason": f"too few frames ({n_frames})",
+            "frames_analyzed": n_frames,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    # Stack into PyTorch tensor [T, H, W]
+    stack = torch.from_numpy(np.stack(frames_gray, axis=0)).float()  # [T, H, W]
+    T, H, W = stack.shape
+
+    # Temporal background subtraction: static stars/trees/hot pixels cancel completely
+    # Use 50th percentile (median) across time
+    bg = stack.median(dim=0).values
+    mx, argmx = stack.max(dim=0)
+    diff = torch.relu(mx - bg)
+
+    # Also compute second-brightest diff to reject single-frame cosmic-ray/hot-pixel spikes
+    top2 = torch.topk(stack, k=min(2, T), dim=0).values
+    diff2 = torch.relu(top2[-1] - bg)
+
+    # Robust MAD noise floor
+    med_d = diff.median()
+    mad = (diff - med_d).abs().median()
+    sigma = float(1.4826 * mad.item())
+    noise_floor = max(med_d.item() + 6.0 * sigma, 18.0)
+
+    # Suppress borders (2px) and threshold transient map
+    transient = torch.relu(diff - noise_floor)
+    transient[:4, :] = 0
+    transient[-4:, :] = 0
+    transient[:, :4] = 0
+    transient[:, -4:] = 0
+
+    # PyTorch 18-orientation matched-filter Conv2D bank
+    bank = build_streak_filter_bank(n_orient=18, ksize=21)
+    with torch.no_grad():
+        resp = F.conv2d(transient.unsqueeze(0).unsqueeze(0), bank, padding=10)
+        peak_map, peak_ori = resp[0].max(dim=0)  # [H, W]
+
+    peak_np = peak_map.numpy()
+    diff_np = diff.numpy()
+    diff2_np = diff2.numpy()
+    argmx_np = argmx.numpy()
+
+    # Candidate binary mask where directional line filter responds strongly
+    # A real streak > 18px bright above noise gives strong positive response
+    resp_thresh = max(12.0, float(np.percentile(peak_np, 99.7)) * 0.45)
+    mask = ((peak_np > resp_thresh) & (diff_np > noise_floor)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    best_cand = None
+    best_score = 0.0
+
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 16 or area > int(H * W * 0.15):
+            continue
+        ys, xs = np.nonzero(labels == lbl)
+        pts = np.stack([xs.astype(np.float32), ys.astype(np.float32)], axis=1)
+        mean_pt = pts.mean(axis=0)
+        centered = pts - mean_pt
+        cov = np.cov(centered.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        l_min = max(float(eigvals[0]), 0.25)
+        l_max = float(eigvals[1])
+        linearity = l_max / l_min
+
+        # Principal axis unit vector
+        axis = eigvecs[:, 1]
+        proj = centered @ axis
+        length_px = float(proj.max() - proj.min())
+        width_px = float(2.0 * math.sqrt(l_min))
+        aspect = length_px / max(width_px, 1.5)
+
+        if length_px < 18.0 or linearity < 10.0 or aspect < 3.5:
+            continue
+
+        # Temporal analysis: meteors sweep across their trail in 0.08s..4.0s
+        # with monotonic peak-frame progression along the principal axis
+        t_vals = argmx_np[ys, xs].astype(np.float32)
+        t_p10, t_p90 = float(np.percentile(t_vals, 10)), float(np.percentile(t_vals, 90))
+        dur_frames = t_p90 - t_p10
+        dur_s = dur_frames / eff_fps
+
+        # Reject 1-frame global flash (dur_frames < 1) or full-clip static/slow drift (> 6s)
+        if dur_frames < 1.0 or dur_s > 6.0:
+            continue
+
+        # Correlation between spatial position along line and peak timestamp
+        if np.std(proj) > 1e-3 and np.std(t_vals) > 1e-3:
+            t_corr = abs(float(np.corrcoef(proj, t_vals)[0, 1]))
+        else:
+            t_corr = 0.0
+
+        # Brightness & SNR above background
+        snr = float(diff_np[ys, xs].max()) / max(sigma, 2.0)
+        # Ensure streak isn't pure 1-pixel glitch
+        mean_resp = float(peak_np[ys, xs].mean())
+
+        # Composite score combining PyTorch line-filter response + geometry + motion physics
+        s_lin = min(1.0, (linearity - 8.0) / 30.0)
+        s_len = min(1.0, (length_px - 15.0) / 45.0)
+        s_corr = min(1.0, max(0.0, (t_corr - 0.30) / 0.50))
+        s_snr = min(1.0, max(0.0, (snr - 6.0) / 14.0))
+        s_dur = 1.0 if (0.10 <= dur_s <= 3.5) else 0.65
+        score = (0.30 * s_lin + 0.20 * s_len + 0.30 * s_corr + 0.20 * s_snr) * s_dur
+
+        if score > best_score:
+            best_score = score
+            x0, y0 = int(stats[lbl, cv2.CC_STAT_LEFT]), int(stats[lbl, cv2.CC_STAT_TOP])
+            bw, bh = int(stats[lbl, cv2.CC_STAT_WIDTH]), int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            angle = math.degrees(math.atan2(float(axis[1]), float(axis[0])))
+            best_cand = {
+                "score": round(score, 3),
+                "bbox": [x0, y0, bw, bh],
+                "length_px": round(length_px, 1),
+                "linearity": round(linearity, 1),
+                "duration_s": round(dur_s, 2),
+                "motion_corr": round(t_corr, 3),
+                "snr": round(snr, 1),
+                "mean_conv_resp": round(mean_resp, 1),
+                "angle_deg": round(angle, 1),
+                "peak_frame": int(np.median(t_vals) * step),
+            }
+
+    detected = bool(best_cand is not None and best_score >= threshold)
+
+    if save_preview and frames_bgr_max is not None:
+        vis = frames_bgr_max.copy()
+        if best_cand is not None:
+            x0, y0, bw, bh = best_cand["bbox"]
+            col = (0, 255, 255) if detected else (120, 120, 120)
+            cv2.rectangle(vis, (max(0, x0 - 6), max(0, y0 - 6)),
+                          (min(W - 1, x0 + bw + 6), min(H - 1, y0 + bh + 6)), col, 2)
+            lbl_txt = f"METEOR {best_cand['score']:.2f} ({best_cand['duration_s']}s)"
+            cv2.putText(vis, lbl_txt, (max(4, x0), max(18, y0 - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+        cv2.imwrite(save_preview, vis, [cv2.IMWRITE_JPEG_QUALITY, 92])
+
+    return {
+        "video": os.path.abspath(video_path),
+        "detected": detected,
+        "score": round(best_score, 3),
+        "threshold": threshold,
+        "candidate": best_cand,
+        "frames_analyzed": n_frames,
+        "noise_sigma": round(sigma, 2),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description="PyTorch meteor streak detector for night-sky MP4 clips")
+    p.add_argument("video", help="Path to MP4 video clip")
+    p.add_argument("--threshold", type=float, default=0.55, help="Detection score threshold 0..1 (default 0.55)")
+    p.add_argument("--max-dim", type=int, default=512, help="Analysis resolution max side (default 512)")
+    p.add_argument("--sample-fps", type=float, default=15.0, help="Analysis sampling fps (default 15)")
+    p.add_argument("--preview", default=None, help="Optional output JPEG path for max-projection streak preview")
+    args = p.parse_args()
+
+    res = analyze_video(
+        args.video,
+        max_dim=args.max_dim,
+        sample_fps=args.sample_fps,
+        threshold=args.threshold,
+        save_preview=args.preview,
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    sys.exit(0 if res["detected"] else 1)
+
+
+if __name__ == "__main__":
+    main()

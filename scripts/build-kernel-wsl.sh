@@ -45,7 +45,10 @@ fi
 cp "$REPO/output/sm8475-xiaomi-thor.dts" "$SRC/arch/arm64/boot/dts/qcom/sm8475-xiaomi-thor.dts"
 cp "$REPO/output/panel-xiaomi-l1-38-0c-0a.c" "$SRC/drivers/gpu/drm/panel/panel-xiaomi-l1-38-0c-0a.c"
 cp "$REPO/output/imx989.c" "$SRC/drivers/media/i2c/imx989.c"
-if [ -f "$REPO/output/patches/imx989-kconfig-makefile.patch" ] && ! grep -q "config VIDEO_IMX989" "$SRC/drivers/media/i2c/Kconfig"; then
+cp "$REPO/output/imx586.c" "$SRC/drivers/media/i2c/imx586.c"
+cp "$REPO/output/ov32c.c" "$SRC/drivers/media/i2c/ov32c.c"
+if [ -f "$REPO/output/patches/imx989-kconfig-makefile.patch" ] && ! grep -q "config VIDEO_IMX586" "$SRC/drivers/media/i2c/Kconfig"; then
+    git -C "$SRC" checkout -- drivers/media/i2c/Kconfig drivers/media/i2c/Makefile 2>/dev/null || true
     patch -d "$SRC" -p1 < "$REPO/output/patches/imx989-kconfig-makefile.patch"
 fi
 [ -f "$REPO/output/patches/dsi_host.c" ] && cp "$REPO/output/patches/dsi_host.c" "$SRC/drivers/gpu/drm/msm/dsi/dsi_host.c"

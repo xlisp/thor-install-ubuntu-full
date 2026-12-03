@@ -1072,6 +1072,179 @@ def cmd_serve(args):
         engine.stop()
 
 
+def cmd_meteor(args):
+    """Continuous loop meteor recorder with background PyTorch streak detection.
+
+    Records fixed-duration (default 10s) MP4 segments continuously in a rolling
+    buffer (retaining at most --keep-recent clips). Each completed segment is
+    analyzed asynchronously by /usr/local/bin/thor-meteor-detect (PyTorch):
+    - If a meteor streak is detected: permanently saved to --out-dir along with
+      a composite max-projection streak preview JPEG and JSON metadata.
+    - If no meteor is detected: deleted automatically (unless --keep-all).
+    """
+    import shutil
+    w, h = args.size
+    out_dir = os.path.expanduser(args.out_dir)
+    buf_dir = os.path.join(out_dir, "buffer")
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(buf_dir, exist_ok=True)
+
+    stop_flag = threading.Event()
+
+    def _on_sig(signum, frame):
+        stop_flag.set()
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    engine = CameraEngine(w, h, args.rotate)
+    engine.start()
+
+    # Analysis queue + worker thread (PyTorch detector runs in background without dropping frames)
+    analyze_q = queue.Queue()
+    stats = {"segments": 0, "meteors": 0, "deleted": 0, "kept_buffer": 0}
+    stats_lock = threading.Lock()
+    recent_buf_files = []  # rolling ring buffer capped at args.keep_recent
+
+    def _enforce_ring_buffer():
+        while len(recent_buf_files) > args.keep_recent:
+            old = recent_buf_files.pop(0)
+            if os.path.exists(old):
+                try:
+                    os.remove(old)
+                    with stats_lock:
+                        stats["deleted"] += 1
+                except OSError:
+                    pass
+
+    def _analyzer_loop():
+        while True:
+            clip_path = analyze_q.get()
+            if clip_path is None:
+                break
+            if not os.path.exists(clip_path):
+                continue
+            if args.no_detect:
+                recent_buf_files.append(clip_path)
+                _enforce_ring_buffer()
+                continue
+            base = os.path.basename(clip_path)
+            tmp_preview = clip_path.replace(".mp4", "_streak.jpg")
+            try:
+                r = subprocess.run(
+                    [
+                        "/usr/local/bin/thor-meteor-detect",
+                        clip_path,
+                        "--threshold", str(args.threshold),
+                        "--preview", tmp_preview,
+                    ],
+                    capture_output=True, text=True, timeout=60,
+                )
+                res = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {"detected": False, "score": 0.0}
+            except Exception as e:
+                res = {"detected": False, "score": 0.0, "error": str(e)}
+
+            if res.get("detected"):
+                dst_mp4 = os.path.join(out_dir, base.replace("SEG_", "METEOR_"))
+                dst_jpg = dst_mp4.replace(".mp4", "_streak.jpg")
+                dst_json = dst_mp4.replace(".mp4", ".json")
+                shutil.move(clip_path, dst_mp4)
+                if os.path.exists(tmp_preview):
+                    shutil.move(tmp_preview, dst_jpg)
+                with open(dst_json, "w") as jf:
+                    json.dump(res, jf, ensure_ascii=False, indent=2)
+                with stats_lock:
+                    stats["meteors"] += 1
+                print(
+                    f"[METEOR!] Saved {dst_mp4} (score={res.get('score')}, "
+                    f"dur={res.get('candidate', {}).get('duration_s')}s)",
+                    flush=True,
+                )
+            else:
+                if os.path.exists(tmp_preview):
+                    try:
+                        os.remove(tmp_preview)
+                    except OSError:
+                        pass
+                if args.keep_all:
+                    recent_buf_files.append(clip_path)
+                    _enforce_ring_buffer()
+                else:
+                    try:
+                        os.remove(clip_path)
+                        with stats_lock:
+                            stats["deleted"] += 1
+                    except OSError:
+                        pass
+                    print(
+                        f"[clean] No meteor in {base} (score={res.get('score', 0.0)}, "
+                        f"{res.get('elapsed_s', 0)}s) -> deleted",
+                        flush=True,
+                    )
+
+    analyzer = threading.Thread(target=_analyzer_loop, daemon=True)
+    analyzer.start()
+
+    try:
+        apply_cli_controls(engine, args)
+        engine.wait_frames(8, timeout=10.0)
+        if args.focus == "auto" and args.lens is None:
+            engine.af.start_scan(args.roi[0], args.roi[1], args.rotate)
+            engine.wait_af(timeout=8.0)
+
+        print(
+            f"Meteor loop recorder started: {w}x{h}, segment={args.segment}s, "
+            f"keep_recent={args.keep_recent}, exp={args.exposure or 'auto'}us, "
+            f"gain={args.gain or 'auto'}x, focus={args.focus}, out={out_dir}",
+            flush=True,
+        )
+
+        seg_idx = 0
+        while not stop_flag.is_set():
+            if args.max_segments > 0 and seg_idx >= args.max_segments:
+                break
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            seg_path = os.path.join(buf_dir, f"SEG_{ts}.mp4")
+            engine.start_video(
+                out_path=seg_path,
+                with_audio=args.audio,
+                audio_gain_db=24,
+                crf=args.crf,
+                segment_sec=0,
+            )
+            t0 = time.monotonic()
+            while not stop_flag.is_set() and (time.monotonic() - t0) < args.segment:
+                time.sleep(0.1)
+            res = engine.stop_video()
+            seg_idx += 1
+            with stats_lock:
+                stats["segments"] += 1
+
+            # Enforce hard cap on buffer directory even if analysis queue backs up
+            buf_all = sorted(
+                [os.path.join(buf_dir, f) for f in os.listdir(buf_dir) if f.endswith(".mp4")]
+            )
+            while len(buf_all) > args.keep_recent:
+                oldest = buf_all.pop(0)
+                if oldest != seg_path and os.path.exists(oldest):
+                    try:
+                        os.remove(oldest)
+                    except OSError:
+                        pass
+
+            if os.path.exists(seg_path) and os.path.getsize(seg_path) > 4096:
+                analyze_q.put(seg_path)
+            else:
+                print(f"[warn] Empty segment {seg_path}: {res.get('error')}", flush=True)
+    finally:
+        engine.stop()
+        analyze_q.put(None)
+        analyzer.join(timeout=30.0)
+        with stats_lock:
+            summary = dict(stats)
+        print(f"Meteor recorder stopped: {json.dumps(summary)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="thor-cam",
@@ -1106,6 +1279,20 @@ def main():
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1; 0.0.0.0 for LAN)")
     p_serve.add_argument("--port", type=int, default=8765, help="HTTP port (default 8765)")
     p_serve.set_defaults(func=cmd_serve)
+
+    p_meteor = sub.add_parser("meteor", help="Continuous 10s loop meteor recorder + PyTorch streak detector")
+    add_common_camera_args(p_meteor, default_size="1920x1080")
+    p_meteor.set_defaults(focus="infinity", exposure=30000, gain=32.0)
+    p_meteor.add_argument("--segment", type=float, default=10.0, help="Seconds per loop segment (default 10)")
+    p_meteor.add_argument("--keep-recent", type=int, default=10, help="Max recent buffer segments to keep (default 10)")
+    p_meteor.add_argument("--max-segments", type=int, default=0, help="Stop after N segments (0 = run forever)")
+    p_meteor.add_argument("--threshold", type=float, default=0.55, help="PyTorch meteor score threshold 0..1 (default 0.55)")
+    p_meteor.add_argument("--crf", type=int, default=22, help="H.264 CRF quality (default 22)")
+    p_meteor.add_argument("--audio", action="store_true", help="Also record microphone audio (default off)")
+    p_meteor.add_argument("--no-detect", action="store_true", help="Disable PyTorch detection (pure 10-clip ring buffer)")
+    p_meteor.add_argument("--keep-all", action="store_true", help="Keep latest --keep-recent non-meteor clips instead of deleting immediately")
+    p_meteor.add_argument("--out-dir", default=os.path.join(VIDEO_DIR, "meteors"), help="Directory for confirmed meteor clips")
+    p_meteor.set_defaults(func=cmd_meteor)
 
     args = parser.parse_args()
     args.func(args)

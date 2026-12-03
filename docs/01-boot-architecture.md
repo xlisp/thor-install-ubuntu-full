@@ -149,10 +149,109 @@ console=tty0 earlycon clk_ignore_unused pd_ignore_unused regulator_ignore_unused
 
 | 看到的现象 | 卡在哪个阶段 | 典型原因 |
 | --- | --- | --- |
-| 直接掉回 Fastboot，屏幕不切内核 | Stage 1 (ABL) | DTB 缺少 `qcom,msm-id` / `qcom,board-id` 或 `vendor_boot` 镜像头错误 |
+| 直接掉回 Fastboot，屏幕不切内核 | Stage 1 (ABL) | DTB 缺少 `qcom,msm-id` / `qcom,board-id` 或 `vendor_boot` 镜像头错误；或 `misc` 分区残留 `boot-recovery`（用 `fastboot continue` 跳过并清空 `misc` 前 64 字节） |
 | 出现小米 Logo 后直接黑屏，但 SSH 正常 | Stage 2 (内核) | `splash_region` 名不对 / 缺少 `regulator_ignore_unused` / 误用 `fw_devlink.sync_state=timeout` |
 | 画面永久卡在小米 Logo，但 SSH 正常 | Stage 2 (内核) | `CONFIG_SM_DISPCC_8450=y` 且 DTB 未禁用 `/soc@0/clock-controller@af00000` |
 | 屏幕显示 `thor diagnostics`，`ldo10` 为空且无 `sd*` 磁盘 | Stage 2→3 | `pm8350c` 某路稳压器不在 `cmd-db` 导致 UFS/USB 全部 `-517` |
 | 串口 `COM7` 连上立刻断开或只回显无提示符 | Stage 3→4 | initramfs 缺 `-hupcl`，或 `serial-getty@ttyGS0` 误写 `%t` 而非 `%I` |
 | 桌面起来了但没 WiFi、没电池电量 | Stage 4 | `thor-hw-bringup.service` 未运行或 `/lib/firmware` 缺少 `*.mdt -> *.mbn` 软链 |
 | 桌面起来了但触摸软键盘弹不出来 | Stage 5 | `onboard` `hide-on-key-press=true` 被侧键锁死，用 `/usr/local/bin/thor-toggle-kb` 解除 |
+
+---
+
+## 8. 致命防呆指南：A/B 防回退、`misc` 卡 Fastboot 与 TWRP 安全红线
+
+> **血泪教训**：本机 Slot A 保留原厂 HyperOS（Android 15），Slot B 运行原生 Ubuntu（根文件系统在共享的 `userdata` ext4 分区）。**只要在 Slot A 激活状态下正常启动一次 HyperOS，HyperOS 会发现 `userdata` 不是加密 Android 分区并直接格式化 `userdata`，瞬间清空整个 Ubuntu 系统！**
+
+### 8.1 为什么会「什么都没操作」就自动切回 Slot A？
+高通 A/B 引导机制在 `/dev/sde` 的 GPT 分区表里为 `boot_b`（`idx=42`）维护了 8 位启动属性（位于 64-bit `attrs` 的 bit 48~55）：
+- `bit 48..49`：`priority`（优先级，`3` = 当前槽位，`2` = 备用槽位）
+- `bit 50`：`active`（`1` = 激活）
+- `bit 51..53`：`tries_remaining`（剩余尝试次数，默认 `7`）
+- `bit 54`：`successful_boot`（`1` = 已确认启动成功，**置 1 后不再递减 `tries_remaining`**）
+- `bit 55`：`unbootable`（`1` = 不可启动）
+
+**触发链路**：
+1. 每次通过 `fastboot set_active b`（包括运行 `scripts/flash-thor.ps1` 重刷内核）时，Bootloader 会把 `boot_b` 的 `successful_boot` 重置为 **`0`**、`tries_remaining` 重置为 **`7`**（`attrs = 0x003f000000000000`）。
+2. Ubuntu 不会像 Android 那样调用 `bootctrl` HAL 上报启动成功，因此**每重启一次，`slot-retry-count:b` 就减 1**。
+3. 重启满 **7 次** 后，`slot-retry-count:b` 归零，ABL 将 Slot B 标为 `slot-unbootable:b:yes`，并**自动将 `current-slot` 切回 `a`**！此时如果直接重启进系统，就会启动 HyperOS 清空 Ubuntu。
+
+### 8.2 永久防回退操作（每次 `fastboot set_active b` 后务必执行一次）
+
+**① 进入 Fastboot 时先检查槽位状态**：
+```bash
+fastboot getvar current-slot
+fastboot getvar slot-successful:b
+fastboot getvar slot-retry-count:b
+```
+如果发现 `current-slot: a`，**切勿直接 `fastboot reboot`**！必须先执行 `fastboot set_active b` 再重启。
+
+**② 进入 Ubuntu 后，在手机端将 `/dev/sde` 主/备 GPT 中 `boot_b` 的 `successful_boot`（bit 54）置为 `1`（`0x003f... → 0x007f...`）并重算主备 CRC32**：
+```bash
+python3 scripts/thor_serial.py run '
+python3 - << "PYEOF"
+import os, struct, zlib
+DEV, LBA = "/dev/sde", 4096
+crc32 = lambda d: zlib.crc32(d) & 0xffffffff
+def check_hdr(hdr, tbl):
+    assert hdr[:8] == b"EFI PART"
+    hsize, hcrc = struct.unpack_from("<II", hdr, 12)
+    pcrc = struct.unpack_from("<I", hdr, 88)[0]
+    assert crc32(hdr[:16] + b"\x00"*4 + hdr[20:hsize]) == hcrc
+    assert crc32(tbl) == pcrc
+    return hsize
+with open(DEV, "r+b", buffering=0) as f:
+    f.seek(LBA); p_hdr = bytearray(f.read(LBA))
+    p_my, p_alt = struct.unpack_from("<QQ", p_hdr, 24)
+    p_plba = struct.unpack_from("<Q", p_hdr, 72)[0]
+    n, esz = struct.unpack_from("<II", p_hdr, 80)
+    f.seek(p_plba * LBA); p_tbl = bytearray(f.read(n * esz))
+    p_hsz = check_hdr(bytes(p_hdr), bytes(p_tbl))
+    f.seek(p_alt * LBA); b_hdr = bytearray(f.read(LBA))
+    b_plba = struct.unpack_from("<Q", b_hdr, 72)[0]
+    f.seek(b_plba * LBA); b_tbl = bytearray(f.read(n * esz))
+    b_hsz = check_hdr(bytes(b_hdr), bytes(b_tbl))
+    assert p_tbl == b_tbl
+    for i in range(n):
+        off = i * esz
+        if p_tbl[off+56:off+128].decode("utf-16le").rstrip("\x00") == "boot_b":
+            old = struct.unpack_from("<Q", p_tbl, off + 48)[0]
+            new = old | (1 << 54)
+            struct.pack_into("<Q", p_tbl, off + 48, new)
+            struct.pack_into("<Q", b_tbl, off + 48, new)
+            print(f"boot_b idx={i}: 0x{old:016x} -> 0x{new:016x}")
+            break
+    new_pcrc = crc32(bytes(p_tbl))
+    for hdr, hsz in ((p_hdr, p_hsz), (b_hdr, b_hsz)):
+        struct.pack_into("<I", hdr, 88, new_pcrc)
+        struct.pack_into("<I", hdr, 16, 0)
+        struct.pack_into("<I", hdr, 16, crc32(bytes(hdr[:hsz])))
+    check_hdr(bytes(p_hdr), bytes(p_tbl)); check_hdr(bytes(b_hdr), bytes(b_tbl))
+    f.seek(p_plba * LBA); f.write(p_tbl); f.seek(p_my * LBA); f.write(p_hdr)
+    f.seek(b_plba * LBA); f.write(b_tbl); f.seek(p_alt * LBA); f.write(b_hdr)
+    os.fsync(f.fileno())
+    print("OK: Slot B marked successful_boot=1")
+PYEOF
+'
+```
+完成后 `boot_b` 属性变为 `0x007f000000000000`（`succ=1`），此后正常重启任意次数都不会再扣 `tries` 或回退到 Slot A。
+
+### 8.3 `misc` 分区残留 `boot-recovery` 导致无限掉回 Fastboot
+- **现象**：`current-slot: b` 且 `slot-retry-count:b` 保持 `7` 不变，但每次 `fastboot reboot` 都直接掉回 Fastboot。
+- **原因**：`/dev/disk/by-partlabel/misc` 头部（BCB）残留了 `boot-recovery` 字符串，ABL 尝试以 Slot B 启动 Recovery 失败后退回 Fastboot。
+- **解法**：
+  1. 先执行 `fastboot continue` 绕过 BCB 进入 Ubuntu；
+  2. 进入 Ubuntu 后清空 `misc` 前 64 字节：
+     ```bash
+     dd if=/dev/zero of=/dev/disk/by-partlabel/misc bs=64 count=1 conv=fsync
+     ```
+
+### 8.4 TWRP（`recovery_a` / `recovery_b`）安全使用红线
+- 本机已刷入 `skkk` 维护的 `thor` TWRP（[twrp-3.7.1_12-v9.0_A15-thor-skkk.img](../output/twrp-3.7.1_12-v9.0_A15-thor-skkk.img)）到 `recovery_a` 与 `recovery_b`。刷入 `recovery` 分区本身**不影响** Ubuntu。
+- **架构限制**：该 TWRP 为 Android Boot Image v4（`kernel_size = 0`），仅含 ramdisk，启动时必须借用当前槽位的 `boot` + `vendor_boot` + `dtbo`：
+  - **Slot B 下无法启动 TWRP**（`boot_b` 是主线 Linux 内核且 `dtbo_b` 已擦除）；
+  - 如需使用 TWRP，必须在 Fastboot 下切到 Slot A 后执行 `fastboot reboot recovery`。
+- **绝对红线**：
+  1. 离开 TWRP 前，**必须先将激活槽位切回 Slot B**（TWRP 内 `Reboot -> Slot B`，或重启回 Fastboot 执行 `fastboot set_active b`），**严禁在 Slot A 下点「重启系统」**；
+  2. 如果 TWRP 在 Slot A 下异常崩溃自动重启，请立刻长按 **音量下 + 电源** 拦截回 Fastboot，防止自动落入 HyperOS；
+  3. 严禁在 TWRP 内执行「格式化 Data / Wipe Data」或刷入 Android ROM。

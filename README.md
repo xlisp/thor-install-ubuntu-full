@@ -10,7 +10,7 @@
 | 设备 | Xiaomi 12S Ultra（2203121C，代号 `thor`） |
 | SoC | Qualcomm SM8475（骁龙 8+ Gen 1，taro 平台） |
 | 原系统 | HyperOS 3.0.6.0.VLACNXM（Android 15，中国版 ROM，保留于 Slot A） |
-| Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`） |
+| Bootloader | ✅ 已解锁（运行于 Slot B，严禁切回 Slot A 以防清空 Ubuntu `userdata`；每次 `fastboot set_active b` 后务必重设 `boot_b` `successful_boot=1`，详见 [docs/01-boot-architecture.md](docs/01-boot-architecture.md#8-致命防呆指南ab-防回退misc-卡-fastboot-与-twrp-安全红线)） |
 | 主线内核 | ✅ `7.2.10-thor+`（全内建 `=y`：原生 Adreno 730 GPU/OLED + USB OTG 全外设 + 5G IPA/RmNet/RMTFS + AudioReach 声卡/语音通话/听筒切换 + **Sony IMX989 1英寸主摄/CAMSS C-PHY/AK7316 对焦/PM8008I+PM8010J**，[output/boot-full.img](output/boot-full.img)） |
 | 图形与 GPU | ✅ **Adreno 730（`freedreno FD730` OpenGL 4.6 + Glamor 硬件加速）** + 原生 1440×3200 三星 OLED 面板（[docs/04-gpu-oled-bringup.md](docs/04-gpu-oled-bringup.md)） |
 | 5G 移动网络 | ✅ **Snapdragon X65 5G NR SA + IPA v5.1 + QMAPv5 双栈（IPv4/IPv6）**，开机自动联网、断 WiFi 自动切换、室内实测 103.4 Mbps / 34.9 ms（[docs/06-5g-cellular-modem-bringup.md](docs/06-5g-cellular-modem-bringup.md)） |

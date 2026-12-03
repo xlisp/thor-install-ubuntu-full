@@ -130,3 +130,5 @@ Invoke-Fastboot @("reboot")
 Write-Host ""
 Write-Host "Done! Phone is rebooting into Slot B (Ubuntu 26.04)." -ForegroundColor Green
 Write-Host "After ~20s, connect via USB SSH: ssh root@169.254.42.1" -ForegroundColor Green
+Write-Host "IMPORTANT: 'fastboot set_active b' resets slot-successful:b to 0 (7-boot limit)." -ForegroundColor Yellow
+Write-Host "           After booting Ubuntu, re-mark boot_b successful_boot=1 (see docs/01-boot-architecture.md Section 8)." -ForegroundColor Yellow

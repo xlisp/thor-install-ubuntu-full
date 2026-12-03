@@ -17,7 +17,7 @@
 | 电话 / 短信 / 音频 | ✅ **双向 VoLTE/VoNR 清晰通话（呼出 + 呼入响铃接听）+ 中英文短信 + PipeWire/SMPlayer 桌面音频全通**（自研 `thor-imsd`、修复 `ModemManager` netlink UAF、`XIAOMI-THOR-tplg.bin`、`CS35L41` 双功放校准 + TLMM 52 听筒切换 + `WCD938x` 双通道无冲突麦克风 + 桌面 `电话`/`短信`，[docs/07-voice-call-sms-audioreach-bringup.md](docs/07-voice-call-sms-audioreach-bringup.md)） |
 | 主摄像头（1 英寸大底） | ✅ **Sony IMX989（50.3 MP 1 英寸传感器，3-trio MIPI C-PHY @ 2.947 Gsym/s）+ AK7316 对焦马达 + P24C128F EEPROM**，Adreno 730 OpenGL ES 3.2 GPU 加速 `libcamera` 软 ISP 30 fps 实时出图、5 段 CCM 色彩校正、类 iPhone 点击对焦/手动对焦、12.6 MP 拍照、H.264+AAC 录像、专业手动模式（快门/增益/白平衡）与桌面 `相机` 应用，另附 `thor-cam` 命令行/HTTP 自动化拍摄工具（[docs/08-imx989-camera-bringup.md](docs/08-imx989-camera-bringup.md)） |
 | USB OTG | ✅ **Type-C 双角色（Host ↔ Device）**，UCSI 自动切换，内置 U 盘（FAT32/exFAT/NTFS3 自动挂载）与 ESP32 串口驱动（[docs/05-usb-otg-host-bringup.md](docs/05-usb-otg-host-bringup.md)） |
-| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + 电话/短信/音频 + **IMX989 1英寸主摄相机** + 软键盘 + SSH/ADB） |
+| 用户态 | ✅ Ubuntu 26.04 LTS `resolute` arm64（221 GB UFS + 32 GB Swap + XFCE4 桌面 + RustDesk 1.5.3 + 触摸 + WiFi + 5G 流量 + 电话/短信/音频 + **IMX989 1英寸主摄相机** + 软键盘 + SSH/ADB） |
 | 详细点亮与重刷文档 | 📖 **[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**（全过程排坑、安全重刷步骤、脚本与配置索引） |
 
 > **🎉 最新进展（2026-12-02）**：
@@ -49,6 +49,7 @@
 - [10. 目录结构](#10-目录结构)
 - [11. 构建与刷机操作手册](#11-构建与刷机操作手册)
   - [分区大小（256G 版实测）与双槽位安全网](#分区大小256g-版实测与双槽位安全网)
+  - [配置 Swap 交换空间](#配置-swap-交换空间)
 - [12. 当前状态与已知限制](#12-当前状态与已知限制)
 - [13. 硬件点亮路线图：刷入后什么能用？](#13-硬件点亮路线图刷入后什么能用)
 - [14. 刷入 Ubuntu 后，Mac 还能用 adb 连接吗？](#14-刷入-ubuntu-后mac-还能用-adb-连接吗)
@@ -397,6 +398,30 @@ adb reboot bootloader
 ```sh
 apt install phosh phoc phosh-mobile-settings   # 电话壳
 # 或 gnome-shell（平板体验）；GPU/加速后续随固件提取到位
+```
+
+### 配置 Swap 交换空间
+
+刷入后的初始 rootfs 默认 **Swap 为 0**：`/etc/fstab` 仅挂载了根分区 `/`（`/dev/sda36`，ext4），未创建 swapfile；内核已原生开启 `CONFIG_SWAP=y`（未编译 `CONFIG_ZRAM` / `CONFIG_ZSWAP`），因此可直接通过 swapfile 扩展虚拟内存。
+
+对于 10 GiB 物理内存 + 221 GiB UFS 的本机，若运行本地大模型（如 Ollama）或编译大型项目，建议配置 **32 GiB Swap**（总可用内存 42 GiB，同时为系统、模型与 UFS 磨损均衡保留充足剩余空间；**切勿把 `/` 剩余空间全部划给 Swap**，避免根目录满导致无法登录或系统异常）：
+
+```bash
+# 在手机端以 root 执行（按需可将 32G 调整为 16G / 64G）
+fallocate -l 32G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+
+# 开机自动挂载
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile	none	swap	sw	0	0' >> /etc/fstab
+
+# 降低 swappiness，优先使用 10G LPDDR5 内存，减少 UFS 写入与卡顿
+echo 'vm.swappiness=10' > /etc/sysctl.d/99-swap.conf
+sysctl -p /etc/sysctl.d/99-swap.conf
+
+# 验证
+swapon --show && free -h
 ```
 
 ## 12. 当前状态与已知限制

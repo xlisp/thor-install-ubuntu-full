@@ -117,6 +117,46 @@ thor-cam photo --size 1920x1440 --focus infinity --exposure 30000 --gain 32 \
 
 # 输出到 stdout 直接喂给其它程序
 thor-cam photo --size 1920x1440 -o - | python3 detect.py
+
+# 指定镜头拍摄：--camera wide (1x主摄) / ultra (0.5x超广角) / tele (5x长焦)
+thor-cam photo --camera ultra -o ~/Pictures/DCIM/ultra.jpg --json
+```
+
+---
+
+## 6. 多摄扩展、双指缩放切镜头与 PyTorch 流星循环录制
+
+### 6.1 多摄硬件与驱动状态（SM8475 量产版 `thor_24.dts`）
+
+| 镜头 | 传感器 / 模组 | 总线与从机地址 | 时钟 / 复位 / 电源 | 当前状态 |
+| --- | --- | --- | --- | --- |
+| **1x 主摄** | Sony IMX989（1 英寸）+ AK7316 AF | `cci0_i2c1 @ 0x10` | `MCLK2 (gpio102)`, `rst gpio126`, `mipisel gpio180` | ✅ 全功能（12.6MP / 录像 / AF / 手动） |
+| **0.5x 超广角** | Sony IMX586（4-lane D-PHY）+ AK7314 AF | `cci0_i2c0 @ 0x1a` | `MCLK1 (gpio101)`, `rst gpio60`, `AVDD gpio107`, `pm8008i_l1/l4/l5` | ✅ 已点亮（12MP `3992×3000` + GPU ISP + AF） |
+| **5x 潜望长焦** | Sony IMX586（3-trio C-PHY）+ SEM1217S OIS | `cci1_i2c0 @ 0x1a` | `MCLK0 (gpio100)`, `rst gpio128`, `AVDD gpio174`, `pm8008i_l2/l4/l6/l7` | ⚠️ 驱动/固件/DTB 已就绪；`cci1` 总线与 OIS/陀螺仪 (`0x61`/`0x35`) 已应答，传感器 `0x1a` 暂 NACK 待进一步排查 |
+| **前置 32MP** | OmniVision OV32C | `cci1_i2c1 @ 0x18` (`cci3`) | `gpio208/209` 受 TrustZone AON 保护 | ⚠️ `ov32c.c` 与固件已就绪；为避免触发 TZ XPU 重启，主线 TLMM 暂不触碰 `gpio208/209` |
+
+> **关键硬件踩坑记录**：
+> 1. 生产版 SM8475 `thor`（`thor_24.dts`）上，超广角复位引脚为 **`gpio60`**，底扬声器 `cs35l41@42` 复位为 **`gpio24`**（早期 SM8450 工程板 `thor_21` 是反的，混用会导致扬声器与超广角冲突）。
+> 2. `cci3`（`gpio208/209`）由 TrustZone AON 保护，主线 `&cci1` 必须覆写 `pinctrl-0 = <&cci2_default>` 避免触碰 `gpio208/209`。
+
+### 6.2 双指缩放与自动切换光学镜头
+
+[thor-camera-ui](../phone-overlay/usr/local/bin/thor-camera-ui) 现已支持：
+- **双指捏合缩放**（`Gtk.GestureZoom`）与底部快捷倍率栏（`0.5x | 1x | 2x | 5x | 10x`，最高 `20x`）；
+- **自动光学镜头切换**：缩放 `< 0.95x` 自动切至 **0.5x 超广角 IMX586**，`0.95x ~ 5x` 使用 **1x 主摄 IMX989**，`>= 5.0x` 在长焦在线时自动切至 **5x 潜望长焦**（否则平滑使用主摄高像素数码裁切）；
+- 预览、拍照、录像与点击对焦 ROI 均同步适配当前缩放倍率。
+
+### 6.3 主摄流星循环录制 + PyTorch 自动检测
+
+- **PyTorch 检测引擎**：[thor-meteor-detect](../phone-overlay/usr/local/bin/thor-meteor-detect) 调用机内已有 PyTorch 环境（`/home/ubuntu/ocr/.venv/bin/python`，PyTorch 2.15 + OpenCV 5.1），基于时间维 `Max - Median` 背景扣除 → MAD 噪声估计 → 18 方向 Conv2D 匹配滤波条纹检测 → PCA 线性度 + 持续时间 + 时空单调推进相关性判断流星，单段 10 秒视频分析耗时约 `1.3–1.8s`。
+- **桌面一键模式**：点击 `thor-camera-ui` 顶部 **`☄️ 流星`** 按钮，自动切至 1x 主摄、锁焦 `∞`（`19.1`）、设夜景曝光（`30ms`, `32x`），连续 10 秒循环录制，最多保留最近 10 段缓冲；后台异步检测，**有流星自动归档至 `~/Videos/DCIM/meteors/METEOR_*.mp4`（附带最大投影轨迹预览图 `*_streak.jpg` 与 `.json`）**，无流星自动删除。
+- **命令行模式**：
+```bash
+# 默认：10 秒一段、最多保留 10 段缓冲、自动检测并删除无流星片段
+thor-cam meteor
+
+# 自定义段长/阈值/保留策略
+thor-cam meteor --segment 10 --keep-recent 10 --threshold 0.55 --out-dir ~/Videos/DCIM/meteors
 ```
 
 | 参数 | 说明 |

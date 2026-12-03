@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
-"""Xiaomi 12S Ultra (thor) IMX989 1-Inch Camera UI (GTK3 + libcamera).
+"""Xiaomi 12S Ultra (thor) Multi-Camera UI (GTK3 + libcamera + PyTorch Meteor).
 
 Features:
-- Adreno 730 GPU-accelerated libcamera Software ISP + 5-zone IMX989 CCM
-- Default 12.6MP (4096x3072, JPEG quality 97, 4:4:4) crisp high-res photography
-- iPhone-style Touch-to-Focus: tap anywhere on the viewfinder for fast,
-  pipeline-synchronized ROI contrast autofocus (2-stage sweep + parabolic lock)
-- Pro Manual Mode (M): live manual Shutter Speed + ISO/Gain + Manual Focus slider
-- H.264 + PipeWire AAC MP4 video recording with +24 dB speech boost & limiter,
-  supporting live touch-to-focus during recording
+- Multi-camera optical switching:
+  * 0.5x Ultrawide: Sony IMX586 (4000x3000, AK7314 AF)
+  * 1x Main 1-inch: Sony IMX989 (4096x3072, AK7316 AF)
+  * 5x Telephoto:   Sony IMX586 Periscope (auto-enabled when detected)
+- Two-finger pinch-to-zoom (Gtk.GestureZoom) + quick zoom bar (0.5x/1x/2x/5x/10x)
+  with automatic optical lens switching (<0.95x -> 0.5x Ultra, >=5.0x -> 5x Tele)
+- iPhone-style Touch-to-Focus (zoom-aware ROI contrast AF)
+- Pro Manual Mode (M): live Shutter Speed + ISO/Gain + Manual Focus slider
+- H.264 + PipeWire AAC MP4 video recording (+24 dB speech boost & limiter)
+- One-tap PyTorch Meteor Loop Recording (10s segments, keep <=10 recent,
+  auto-detect meteors via /usr/local/bin/thor-meteor-detect and delete empty clips)
 """
+from collections import deque
+from datetime import datetime
+import json
 import math
 import mmap
 import os
 import queue
 import selectors
+import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -30,23 +37,47 @@ import libcamera as lc
 
 PHOTO_DIR = os.path.expanduser("~/Pictures/DCIM")
 VIDEO_DIR = os.path.expanduser("~/Videos/DCIM")
+METEOR_DIR = os.path.expanduser("~/Videos/DCIM/meteors")
+METEOR_DETECT_BIN = "/usr/local/bin/thor-meteor-detect"
+
 os.makedirs(PHOTO_DIR, exist_ok=True)
 os.makedirs(VIDEO_DIR, exist_ok=True)
 
-# Default to 12.6MP full-sensor mode so photos have full IMX989 detail (3-10 MB)
 MODES = [
-    ("高清 4096×3072 (12.6MP)", 4096, 3072),
+    ("高清 12MP (4:3)", 4096, 3072),
     ("流畅 1920×1440 (4:3)", 1920, 1440),
     ("视频 1920×1080 (16:9)", 1920, 1080),
 ]
 
+LENS_INFO = {
+    "ultra": {"label": "0.5x 超广角", "short": "0.5x", "base_zoom": 0.5, "max_w": 4000, "max_h": 3000},
+    "wide":  {"label": "1x 主摄",    "short": "1x",   "base_zoom": 1.0, "max_w": 4096, "max_h": 3072},
+    "tele":  {"label": "5x 长焦",    "short": "5x",   "base_zoom": 5.0, "max_w": 4000, "max_h": 3000},
+}
+
 # Calibrated from Xiaomi 12S Ultra IMX989 EEPROM (afCaliInfoOffset):
-# Infinity ≈ 19.1, 10cm Macro ≈ 45.7, Super Macro ≈ 58.3 (0..100 scale)
 INFINITY_LENS = 19.1
 MACRO_LENS = 46.0
 COARSE_POSITIONS = [14.0, 22.0, 30.0, 38.0, 46.0, 56.0, 68.0]
 MACRO_EXT_POSITIONS = [78.0, 88.0]
 FINE_OFFSETS = [-5.0, -2.5, 0.0, 2.5, 5.0]
+
+METEOR_SEGMENT_SEC = 10.0
+METEOR_KEEP_RECENT = 10
+METEOR_THRESHOLD = 0.55
+
+
+def _classify_camera(cam_id):
+    cid = cam_id.lower()
+    if "ac15000" in cid and "i2c-bus@0" in cid:
+        return "ultra"
+    if "ac15000" in cid and "i2c-bus@1" in cid:
+        return "wide"
+    if "ac16000" in cid and "i2c-bus@0" in cid:
+        return "tele"
+    if "camera@10" in cid:
+        return "wide"
+    return "ultra"
 
 
 def _rotate_array(arr, deg):
@@ -59,8 +90,35 @@ def _rotate_array(arr, deg):
     return np.ascontiguousarray(arr)
 
 
-def _view_to_sensor_uv(u, v, rotate_deg):
-    """Map normalized (u, v) on rotated viewfinder back to raw sensor (su, sv)."""
+def _crop_zoom(arr, dz):
+    """Center-crop HxWxC array by digital zoom factor dz >= 1.0."""
+    if dz <= 1.01:
+        return arr
+    h, w = arr.shape[:2]
+    cw = max(64, int(round(w / dz)) & ~1)
+    ch = max(64, int(round(h / dz)) & ~1)
+    x0 = max(0, (w - cw) // 2)
+    y0 = max(0, (h - ch) // 2)
+    return arr[y0:y0 + ch, x0:x0 + cw]
+
+
+def _resize_nn(arr, out_w, out_h):
+    """Fast nearest/box resize for live video digital zoom."""
+    h, w = arr.shape[:2]
+    if w == out_w and h == out_h:
+        return arr
+    yi = (np.arange(out_h) * h // out_h).astype(np.intp)
+    xi = (np.arange(out_w) * w // out_w).astype(np.intp)
+    return np.ascontiguousarray(arr[np.ix_(yi, xi)])
+
+
+def _view_to_sensor_uv(u, v, rotate_deg, digital_zoom=1.0):
+    """Map normalized (u, v) on zoomed+rotated viewfinder back to raw sensor (su, sv)."""
+    if digital_zoom > 1.01:
+        u = 0.5 + (u - 0.5) / digital_zoom
+        v = 0.5 + (v - 0.5) / digital_zoom
+    u = float(np.clip(u, 0.04, 0.96))
+    v = float(np.clip(v, 0.04, 0.96))
     if rotate_deg == 90:
         return v, 1.0 - u
     if rotate_deg == 180:
@@ -116,8 +174,8 @@ class TouchAFController:
         self._lens_reached = False
         self._macro_extended = False
 
-    def trigger_tap(self, view_u, view_v, rotate_deg, show_reticle=True):
-        su, sv = _view_to_sensor_uv(view_u, view_v, rotate_deg)
+    def trigger_tap(self, view_u, view_v, rotate_deg, digital_zoom=1.0, show_reticle=True):
+        su, sv = _view_to_sensor_uv(view_u, view_v, rotate_deg, digital_zoom)
         now = time.monotonic()
         with self.lock:
             self.manual_mode = False
@@ -254,11 +312,7 @@ class TouchAFController:
 
 
 class VideoRecorder:
-    """Background H.264 + AAC MP4 recorder driven by ffmpeg + PipeWire mic.
-
-    Applies +24 dB microphone gain + 80Hz high-pass + peak limiter so voices
-    recorded on Xiaomi 12S Ultra's low-gain DMICs are loud, clear, and unclipped.
-    """
+    """Background H.264 + AAC MP4 recorder driven by ffmpeg + PipeWire mic."""
 
     def __init__(self, in_width, in_height, rotate_deg, out_path,
                  with_audio=True, audio_gain_db=24, crf=22):
@@ -359,7 +413,9 @@ class VideoRecorder:
         if not self.active:
             return
         frame = bgra_raw[:self.in_height, :self.in_width, :]
-        if not frame.flags["C_CONTIGUOUS"]:
+        if frame.shape[0] != self.in_height or frame.shape[1] != self.in_width:
+            frame = _resize_nn(frame, self.in_width, self.in_height)
+        elif not frame.flags["C_CONTIGUOUS"]:
             frame = np.ascontiguousarray(frame)
         try:
             self.q.put_nowait(frame.tobytes())
@@ -410,12 +466,25 @@ class VideoRecorder:
 
 class ThorCameraApp(Gtk.Window):
     def __init__(self):
-        super().__init__(title="相机 · Sony IMX989 1英寸")
+        super().__init__(title="相机 · 小米 12S Ultra")
         self.set_default_size(720, 1280)
         self.connect("destroy", self.on_destroy)
 
-        # Camera state
+        # Multi-camera registry & zoom state
         self.cm = None
+        self.cameras_by_role = {}  # role -> lc.Camera
+        self.active_role = "wide"
+        self.has_af_lens = True
+        self.zoom = 1.0
+        self.min_zoom = 1.0
+        self.max_zoom = 20.0
+        self._pinch_base_zoom = 1.0
+        self._pinch_active = False
+        self._last_pinch_t = 0.0
+        self._switching_cam = False
+        self._zoom_badge_until = 0.0
+
+        # Active camera pipeline
         self.cam = None
         self.allocator = None
         self.stream = None
@@ -423,7 +492,7 @@ class ThorCameraApp(Gtk.Window):
         self.mmaps = {}
         self.running = False
         self.worker = None
-        self.mode_idx = 0  # Default: 4096x3072 12.6MP full resolution!
+        self.mode_idx = 0
         self.rotate_deg = 90
         self.pending_capture = False
         self.warmup_frames = 0
@@ -434,8 +503,8 @@ class ThorCameraApp(Gtk.Window):
         # Pro / Manual Exposure state
         self.ae_lock = threading.Lock()
         self.manual_ae = False
-        self.manual_exp_us = 10000   # 10ms (1/100s)
-        self.manual_gain = 2.0       # ISO 200
+        self.manual_exp_us = 10000
+        self.manual_gain = 2.0
         self.ev_bias = 0.0
         self.last_exp_us = 10000
         self.last_gain = 1.0
@@ -451,6 +520,18 @@ class ThorCameraApp(Gtk.Window):
         self.recorder = None
         self.rec_downsample = 1
 
+        # Meteor loop recording state
+        self.meteor_active = False
+        self.meteor_lock = threading.Lock()
+        self.meteor_seg_idx = 0
+        self.meteor_found = 0
+        self.meteor_deleted = 0
+        self.meteor_ring = deque()
+        self.meteor_seg_start = 0.0
+        self._meteor_rotating = False
+        self._meteor_prev_ae = False
+        self._meteor_prev_mf = False
+
         # Frame & UI state
         self.frame_lock = threading.Lock()
         self.latest_rgb = None
@@ -462,7 +543,7 @@ class ThorCameraApp(Gtk.Window):
         self.last_saved_dir = PHOTO_DIR
 
         self._build_ui()
-        GLib.idle_add(self.start_camera)
+        GLib.idle_add(self._discover_and_start)
 
     def _build_ui(self):
         css = Gtk.CssProvider()
@@ -470,7 +551,7 @@ class ThorCameraApp(Gtk.Window):
             window { background-color: #0e0e11; color: #f2f2f7; }
             button {
                 font-size: 14px; font-weight: 600;
-                padding: 9px 12px; border-radius: 12px;
+                padding: 8px 11px; border-radius: 12px;
                 background-image: none; background-color: #24242c; color: #ffffff;
                 border: 1px solid #383844;
             }
@@ -479,39 +560,49 @@ class ThorCameraApp(Gtk.Window):
             button.pro-on {
                 background-color: #ff9f0a; color: #111114; border-color: #ffd60a;
             }
+            button.meteor-on {
+                background-color: #5e5ce6; color: #ffffff; border-color: #bf5af2;
+            }
+            button.zoom-pill {
+                font-size: 13px; padding: 5px 10px; border-radius: 16px;
+                min-width: 48px; background-color: #1c1c22; color: #d0d0dc;
+            }
+            button.zoom-active {
+                background-color: #ffd60a; color: #111114; border-color: #ffd60a;
+            }
             button.shutter {
                 background-color: #f5f5f7; color: #111114;
                 border: 3px solid #8e8e93;
                 border-radius: 32px; font-size: 17px;
-                min-height: 58px; min-width: 126px;
+                min-height: 56px; min-width: 118px;
             }
             button.shutter:active { background-color: #c7c7cc; }
             button.rec {
                 background-color: #e53935; color: #ffffff;
                 border: 2px solid #ffffff;
-                border-radius: 32px; font-size: 16px;
-                min-height: 58px; min-width: 126px;
+                border-radius: 32px; font-size: 15px;
+                min-height: 56px; min-width: 108px;
             }
             button.rec:active { background-color: #b71c1c; }
             button.rec-active {
                 background-color: #b71c1c; color: #ffffff;
                 border: 3px solid #ff8a80;
-                border-radius: 18px; font-size: 16px;
-                min-height: 58px; min-width: 126px;
+                border-radius: 18px; font-size: 15px;
+                min-height: 56px; min-width: 108px;
             }
-            label.status { font-size: 13px; color: #d0d0dc; }
+            label.status { font-size: 12px; color: #d0d0dc; }
             label.pro { font-size: 12px; color: #ffd60a; min-width: 92px; }
         """)
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         root.set_border_width(8)
         self.add(root)
 
-        # Top bar: mode + rotate + Pro M + gallery
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Top bar: mode + Pro M + Meteor + rotate + gallery
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         self.mode_btn = Gtk.Button(label=MODES[self.mode_idx][0])
         self.mode_btn.connect("clicked", self.on_cycle_mode)
         top.pack_start(self.mode_btn, True, True, 0)
@@ -519,6 +610,11 @@ class ThorCameraApp(Gtk.Window):
         self.pro_btn = Gtk.Button(label="M 手动")
         self.pro_btn.connect("clicked", self.on_toggle_pro)
         top.pack_start(self.pro_btn, False, False, 0)
+
+        self.meteor_btn = Gtk.Button(label="☄️ 流星")
+        self.meteor_btn.set_tooltip_text("主摄 10 秒循环录制 + PyTorch 自动检测流星，无流星自动删除")
+        self.meteor_btn.connect("clicked", self.on_toggle_meteor)
+        top.pack_start(self.meteor_btn, False, False, 0)
 
         self.rot_btn = Gtk.Button(label=f"{self.rotate_deg}°")
         self.rot_btn.connect("clicked", self.on_cycle_rotate)
@@ -530,27 +626,51 @@ class ThorCameraApp(Gtk.Window):
         root.pack_start(top, False, False, 0)
 
         # Status line
-        self.status_lbl = Gtk.Label(label="正在启动 IMX989 1英寸主摄...")
+        self.status_lbl = Gtk.Label(label="正在探测多摄模组...")
         self.status_lbl.get_style_context().add_class("status")
         self.status_lbl.set_xalign(0.0)
         root.pack_start(self.status_lbl, False, False, 0)
 
-        # Viewfinder canvas
+        # Viewfinder canvas with tap-to-focus AND two-finger pinch-to-zoom
         self.darea = Gtk.DrawingArea()
         self.darea.set_hexpand(True)
         self.darea.set_vexpand(True)
-        self.darea.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.darea.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.TOUCH_MASK
+            | Gdk.EventMask.SCROLL_MASK
+        )
         self.darea.connect("draw", self.on_draw)
         self.darea.connect("button-press-event", self.on_tap_viewfinder)
+        self.darea.connect("scroll-event", self.on_scroll_zoom)
+
+        # Two-finger touchscreen pinch gesture
+        self.zoom_gesture = Gtk.GestureZoom.new(self.darea)
+        self.zoom_gesture.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+        self.zoom_gesture.connect("begin", self.on_pinch_begin)
+        self.zoom_gesture.connect("scale-changed", self.on_pinch_scale)
+        self.zoom_gesture.connect("end", self.on_pinch_end)
+
         root.pack_start(self.darea, True, True, 0)
 
-        # Collapsible Pro Manual Exposure / ISO box (shown when M 手动 is active)
+        # Quick Zoom / Optical Lens Switch Bar (0.5x | 1x | 2x | 5x | 10x)
+        zoom_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        zoom_row.set_halign(Gtk.Align.CENTER)
+        self.zoom_btns = {}
+        for zv, lbl in [(0.5, "0.5x"), (1.0, "1x"), (2.0, "2x"), (5.0, "5x"), (10.0, "10x")]:
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("zoom-pill")
+            b.connect("clicked", self.on_zoom_preset, zv)
+            zoom_row.pack_start(b, False, False, 0)
+            self.zoom_btns[zv] = b
+        root.pack_start(zoom_row, False, False, 0)
+
+        # Collapsible Pro Manual Exposure / ISO box
         self.pro_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         exp_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.exp_lbl = Gtk.Label(label="快门 1/100s")
         self.exp_lbl.get_style_context().add_class("pro")
         exp_row.pack_start(self.exp_lbl, False, False, 0)
-        # Log-scale slider 0..100 mapping 100us (1/10000s) .. 30000us (1/33s)
         self.exp_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         self.exp_scale.set_draw_value(False)
         self.exp_scale.set_value(80)
@@ -562,7 +682,6 @@ class ThorCameraApp(Gtk.Window):
         self.iso_lbl = Gtk.Label(label="增益 2.0x")
         self.iso_lbl.get_style_context().add_class("pro")
         iso_row.pack_start(self.iso_lbl, False, False, 0)
-        # Log-scale slider 0..100 mapping 1.0x .. 64.0x
         self.iso_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         self.iso_scale.set_draw_value(False)
         self.iso_scale.set_value(17)
@@ -585,7 +704,7 @@ class ThorCameraApp(Gtk.Window):
         focus_row.pack_start(self.focus_scale, True, True, 0)
 
         inf_btn = Gtk.Button(label="∞")
-        inf_btn.set_tooltip_text("手动锁定无穷远焦点 (星空/远景)")
+        inf_btn.set_tooltip_text("手动锁定无穷远焦点 (星空/流星/远景)")
         inf_btn.connect("clicked", self.on_focus_infinity)
         focus_row.pack_end(inf_btn, False, False, 0)
         root.pack_start(focus_row, False, False, 0)
@@ -621,9 +740,25 @@ class ThorCameraApp(Gtk.Window):
             return False
         GLib.idle_add(_do)
 
+    def _update_zoom_pills(self):
+        def _do():
+            # Highlight the closest preset pill
+            best_z = min(self.zoom_btns.keys(), key=lambda z: abs(z - self.zoom))
+            for zv, btn in self.zoom_btns.items():
+                ctx = btn.get_style_context()
+                if zv == best_z:
+                    ctx.add_class("zoom-active")
+                else:
+                    ctx.remove_class("zoom-active")
+                if zv == 0.5:
+                    btn.set_sensitive("ultra" in self.cameras_by_role and not self.meteor_active)
+                else:
+                    btn.set_sensitive(not self.meteor_active)
+            return False
+        GLib.idle_add(_do)
+
     @staticmethod
     def _exp_from_slider(val):
-        # 0..100 -> 100us .. 30000us (log scale)
         return int(round(100.0 * (300.0 ** (val / 100.0))))
 
     @staticmethod
@@ -633,7 +768,6 @@ class ThorCameraApp(Gtk.Window):
 
     @staticmethod
     def _gain_from_slider(val):
-        # 0..100 -> 1.0x .. 64.0x (log scale)
         return round(64.0 ** (val / 100.0), 2)
 
     @staticmethod
@@ -647,18 +781,81 @@ class ThorCameraApp(Gtk.Window):
             return f"{exp_us / 1000.0:.1f}ms"
         return f"1/{int(round(1_000_000.0 / max(1, exp_us)))}s"
 
-    def start_camera(self):
-        self.stop_camera()
-        _, width, height = MODES[self.mode_idx]
-        self._set_status(f"正在打开 IMX989 ({width}×{height})...")
+    def _digital_zoom(self):
+        base = LENS_INFO.get(self.active_role, LENS_INFO["wide"])["base_zoom"]
+        return max(1.0, self.zoom / base)
+
+    def _desired_role_for_zoom(self, z):
+        if z < 0.95 and "ultra" in self.cameras_by_role:
+            return "ultra"
+        if z >= 5.0 and "tele" in self.cameras_by_role:
+            return "tele"
+        if "wide" in self.cameras_by_role:
+            return "wide"
+        return next(iter(self.cameras_by_role.keys()), "wide")
+
+    def _discover_and_start(self):
         try:
             self.cm = lc.CameraManager.singleton()
-            if not self.cm.cameras:
-                self._set_status("未检测到 IMX989 相机设备")
+            self.cameras_by_role = {}
+            for cam in self.cm.cameras:
+                role = _classify_camera(cam.id)
+                if role not in self.cameras_by_role:
+                    self.cameras_by_role[role] = cam
+            if not self.cameras_by_role:
+                self._set_status("未检测到任何相机设备")
                 return False
-            self.cam = self.cm.cameras[0]
+            self.min_zoom = 0.5 if "ultra" in self.cameras_by_role else 1.0
+            self.active_role = "wide" if "wide" in self.cameras_by_role else next(iter(self.cameras_by_role))
+            self.zoom = LENS_INFO[self.active_role]["base_zoom"]
+            self._update_zoom_pills()
+            self.start_camera()
+        except Exception as e:
+            self._set_status(f"相机枚举失败: {e}")
+        return False
+
+    def set_zoom(self, new_zoom, allow_switch=True):
+        if self.meteor_active:
+            return
+        z = float(np.clip(new_zoom, self.min_zoom, self.max_zoom))
+        self.zoom = z
+        self._zoom_badge_until = time.monotonic() + 2.2
+        self._update_zoom_pills()
+
+        with self.rec_lock:
+            is_rec = self.recorder is not None and self.recorder.active
+        # Don't hot-swap hardware sensor mid-recording (use smooth digital zoom while recording)
+        if allow_switch and not is_rec and not self._switching_cam:
+            target_role = self._desired_role_for_zoom(z)
+            if target_role != self.active_role and target_role in self.cameras_by_role:
+                self._switching_cam = True
+                self.active_role = target_role
+                threading.Thread(target=self._switch_camera_worker, daemon=True).start()
+        GLib.idle_add(self.darea.queue_draw)
+
+    def _switch_camera_worker(self):
+        try:
+            self.start_camera()
+        finally:
+            self._switching_cam = False
+
+    def start_camera(self):
+        self.stop_camera()
+        info = LENS_INFO.get(self.active_role, LENS_INFO["wide"])
+        _, req_w, req_h = MODES[self.mode_idx]
+        width = min(req_w, info["max_w"])
+        height = min(req_h, info["max_h"])
+        self._set_status(f"正在打开 {info['label']} ({width}×{height})...")
+        try:
+            if self.cm is None:
+                self.cm = lc.CameraManager.singleton()
+            self.cam = self.cameras_by_role.get(self.active_role)
+            if self.cam is None:
+                self._set_status("未检测到对应镜头")
+                return False
             self.cam.acquire()
 
+            self.has_af_lens = lc.controls.LensPosition in self.cam.controls
             cfg = self.cam.generate_configuration([lc.StreamRole.Viewfinder])
             sc = cfg.at(0)
             sc.size = lc.Size(width, height)
@@ -685,6 +882,9 @@ class ThorCameraApp(Gtk.Window):
                 req.add_buffer(self.stream, buf)
                 self.requests.append(req)
 
+            # Drain any stale requests left by a previously stopped camera
+            self.cm.get_ready_requests()
+
             self.warmup_frames = 8
             self.cam.start()
             for req in self.requests:
@@ -696,7 +896,8 @@ class ThorCameraApp(Gtk.Window):
             self.last_fps_t = time.monotonic()
             self.worker = threading.Thread(target=self._loop, daemon=True)
             self.worker.start()
-            self._set_status(f"IMX989 就绪 · {self.actual_w}×{self.actual_h} · 点击画面任意处对焦")
+            avail = "/".join(LENS_INFO[r]["short"] for r in ("ultra", "wide", "tele") if r in self.cameras_by_role)
+            self._set_status(f"{info['label']} 就绪 · {self.actual_w}×{self.actual_h} · 双指缩放({avail}) · 点击对焦")
         except Exception as e:
             self._set_status(f"相机启动失败: {e}")
             self.stop_camera()
@@ -706,11 +907,16 @@ class ThorCameraApp(Gtk.Window):
         self._stop_recording_sync()
         self.running = False
         if self.worker and self.worker.is_alive():
-            self.worker.join(timeout=2.0)
+            self.worker.join(timeout=2.5)
         self.worker = None
         if self.cam:
             try:
                 self.cam.stop()
+            except Exception:
+                pass
+        if self.cm:
+            try:
+                self.cm.get_ready_requests()
             except Exception:
                 pass
         for mm in self.mmaps.values():
@@ -720,11 +926,6 @@ class ThorCameraApp(Gtk.Window):
                 pass
         self.mmaps = {}
         self.requests = []
-        if self.allocator and self.stream:
-            try:
-                self.allocator.free(self.stream)
-            except Exception:
-                pass
         self.allocator = None
         self.stream = None
         if self.cam:
@@ -735,8 +936,12 @@ class ThorCameraApp(Gtk.Window):
             self.cam = None
 
     def _apply_controls(self, req):
-        req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
-        req.set_control(lc.controls.LensPosition, float(self.af.get_target_lens()))
+        if self.has_af_lens:
+            try:
+                req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
+                req.set_control(lc.controls.LensPosition, float(self.af.get_target_lens()))
+            except Exception:
+                pass
         with self.ae_lock:
             manual_ae = self.manual_ae
             exp_us = self.manual_exp_us
@@ -769,6 +974,8 @@ class ThorCameraApp(Gtk.Window):
                 for req in self.cm.get_ready_requests():
                     if not self.running:
                         break
+                    if self.stream not in req.buffers:
+                        continue
                     self._handle_request(req)
         finally:
             sel.close()
@@ -781,39 +988,49 @@ class ThorCameraApp(Gtk.Window):
         bgra = raw[:, :w * 4].reshape(h, w, 4)
         md = req.metadata
         md_lens = md.get(lc.controls.LensPosition, None)
+        dz = self._digital_zoom()
 
-        if self.warmup_frames > 0:
-            self.warmup_frames -= 1
-            if self.warmup_frames == 0 and not self.af.manual_mode:
-                self.af.trigger_tap(0.5, 0.5, self.rotate_deg, show_reticle=True)
-        else:
-            locked_pos = self.af.on_frame(bgra, md_lens)
-            if locked_pos is not None:
-                self._sync_slider(locked_pos)
+        if self.has_af_lens:
+            if self.warmup_frames > 0:
+                self.warmup_frames -= 1
+                if self.warmup_frames == 0 and not self.af.manual_mode:
+                    self.af.trigger_tap(0.5, 0.5, self.rotate_deg, dz, show_reticle=True)
+            else:
+                locked_pos = self.af.on_frame(bgra, md_lens)
+                if locked_pos is not None:
+                    self._sync_slider(locked_pos)
 
-        # Save full-res JPEG photo (4:4:4 quality=97 for full IMX989 detail)
+        # Save full-res JPEG photo (applying digital zoom crop if zoomed)
         if self.pending_capture:
             self.pending_capture = False
-            rgb_full = _rotate_array(bgra[:, :, 2::-1].copy(), self.rotate_deg)
+            cropped = _crop_zoom(bgra, dz)
+            rgb_full = _rotate_array(cropped[:, :, 2::-1].copy(), self.rotate_deg)
             fname = os.path.join(PHOTO_DIR, datetime.now().strftime("IMG_%Y%m%d_%H%M%S.jpg"))
             threading.Thread(target=self._save_jpeg, args=(rgb_full, fname), daemon=True).start()
             self.flash_until = time.monotonic() + 0.14
 
-        # Push unrotated frame directly to video encoder (ffmpeg handles rotation in NEON)
+        # Push frame to active video/meteor recorder (applying digital zoom if zoomed)
         with self.rec_lock:
             rec = self.recorder
             ds = self.rec_downsample
         if rec is not None and rec.active:
-            src_vid = bgra[::ds, ::ds, :] if ds > 1 else bgra
+            src_vid = _crop_zoom(bgra, dz) if dz > 1.01 else (bgra[::ds, ::ds, :] if ds > 1 else bgra)
             rec.push_frame(src_vid)
 
-        # Downsample cleanly for fast Cairo preview redraw
-        step = max(1, w // 960)
-        small = _rotate_array(bgra[::step, ::step, :], self.rotate_deg)
+        # Rotate meteor 10s segment asynchronously when timer expires
+        now = time.monotonic()
+        if self.meteor_active and not self._meteor_rotating and rec is not None and rec.active:
+            if now - self.meteor_seg_start >= METEOR_SEGMENT_SEC:
+                self._meteor_rotating = True
+                threading.Thread(target=self._rotate_meteor_segment, daemon=True).start()
+
+        # Downsample cleanly for fast Cairo preview redraw (with digital zoom crop!)
+        cropped_prev = _crop_zoom(bgra, dz)
+        step = max(1, cropped_prev.shape[1] // 960)
+        small = _rotate_array(cropped_prev[::step, ::step, :], self.rotate_deg)
 
         # Update FPS & status bar every 0.5s
         self.fps_cnt += 1
-        now = time.monotonic()
         if now - self.last_fps_t >= 0.5:
             self.fps = self.fps_cnt / (now - self.last_fps_t)
             self.fps_cnt = 0
@@ -823,22 +1040,27 @@ class ThorCameraApp(Gtk.Window):
             ct = md.get(lc.controls.ColourTemperature, 0)
             self.last_exp_us = exp or self.last_exp_us
             self.last_gain = gain or self.last_gain
+            info = LENS_INFO.get(self.active_role, LENS_INFO["wide"])
             af_state, _, _, _, _, _, tgt_lens = self.af.get_overlay_info()
             af_map = {"IDLE": "就绪", "SCANNING": "对焦中", "LOCKED": "已合焦", "MANUAL": "手动"}
-            af_txt = af_map.get(af_state, af_state)
+            af_txt = f"{af_map.get(af_state, af_state)}({tgt_lens:.1f})" if self.has_af_lens else "定焦"
             mode_tag = "M" if self.manual_ae else "A"
-            rec_tag = ""
-            if rec is not None and rec.active:
+            extra = ""
+            if self.meteor_active:
+                el = min(int(METEOR_SEGMENT_SEC), int(now - self.meteor_seg_start))
+                extra = f" | ☄️ 第{self.meteor_seg_idx}段 {el:02d}/{int(METEOR_SEGMENT_SEC)}s 捕获:{self.meteor_found} 删:{self.meteor_deleted}"
+            elif rec is not None and rec.active:
                 el = int(now - rec.start_t)
-                rec_tag = f" | 🔴 REC {el//60:02d}:{el%60:02d}"
+                extra = f" | 🔴 REC {el//60:02d}:{el%60:02d}"
             saved = f" · {os.path.basename(self.last_saved)}" if self.last_saved else ""
             self._set_status(
-                f"IMX989 {w}×{h} | {self.fps:.1f}fps | [{mode_tag}] {self._fmt_shutter(exp)} {gain:.1f}x {ct}K | {af_txt}({tgt_lens:.1f}){rec_tag}{saved}"
+                f"{info['label']} {self.zoom:.1f}x | {w}×{h} {self.fps:.1f}fps | [{mode_tag}] {self._fmt_shutter(exp)} {gain:.1f}x {ct}K | {af_txt}{extra}{saved}"
             )
 
         with self.frame_lock:
             self.latest_rgb = small
 
+        del raw, bgra
         GLib.idle_add(self.darea.queue_draw)
 
         req.reuse()
@@ -889,7 +1111,7 @@ class ThorCameraApp(Gtk.Window):
 
         # Draw iPhone-style Touch-to-Focus reticle
         af_state, vu, vv, tap_t, lock_t, vis_until, _ = self.af.get_overlay_info()
-        if vis_until > now and af_state in ("SCANNING", "LOCKED"):
+        if self.has_af_lens and vis_until > now and af_state in ("SCANNING", "LOCKED"):
             rx = dx + vu * disp_w
             ry = dy + vv * disp_h
             base_sz = max(68.0, min(disp_w, disp_h) * 0.18)
@@ -940,10 +1162,45 @@ class ThorCameraApp(Gtk.Window):
             cr.show_text(tag)
             cr.restore()
 
-        # Draw REC pill badge while recording
+        # Draw Zoom pill badge during/after pinch or preset change
+        if now < self._zoom_badge_until or self._pinch_active:
+            info = LENS_INFO.get(self.active_role, LENS_INFO["wide"])
+            ztxt = f"{self.zoom:.1f}x · {info['label']}"
+            cr.save()
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(16)
+            ext = cr.text_extents(ztxt)
+            pw = ext.width + 26
+            ph = 32
+            px = dx + (disp_w - pw) / 2.0
+            py = dy + disp_h - ph - 16
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.68)
+            cr.rectangle(px, py, pw, ph)
+            cr.fill()
+            cr.set_source_rgba(1.0, 0.84, 0.04, 0.96)
+            cr.move_to(px + 13, py + 22)
+            cr.show_text(ztxt)
+            cr.restore()
+
+        # Draw Meteor Loop or REC badge
         with self.rec_lock:
             rec = self.recorder
-        if rec is not None and rec.active:
+        if self.meteor_active:
+            el = min(int(METEOR_SEGMENT_SEC), int(now - self.meteor_seg_start))
+            mtxt = f"☄️ 流星监测 | 第{self.meteor_seg_idx}段 {el:02d}/{int(METEOR_SEGMENT_SEC)}s | 已捕获 {self.meteor_found} 颗"
+            cr.save()
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(14)
+            ext = cr.text_extents(mtxt)
+            px, py, pw, ph = dx + 14, dy + 14, ext.width + 24, 32
+            cr.set_source_rgba(0.22, 0.16, 0.56, 0.80)
+            cr.rectangle(px, py, pw, ph)
+            cr.fill()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
+            cr.move_to(px + 12, py + 21)
+            cr.show_text(mtxt)
+            cr.restore()
+        elif rec is not None and rec.active:
             el = int(now - rec.start_t)
             rec_txt = f"REC  {el // 60:02d}:{el % 60:02d}"
             px, py, pw, ph = dx + 16, dy + 16, 118, 32
@@ -967,8 +1224,37 @@ class ThorCameraApp(Gtk.Window):
             cr.paint()
         return False
 
+    # --- Pinch-to-zoom & scroll-wheel zoom ---
+    def on_pinch_begin(self, gesture, seq):
+        self._pinch_active = True
+        self._pinch_base_zoom = self.zoom
+        self._last_pinch_t = time.monotonic()
+
+    def on_pinch_scale(self, gesture, scale):
+        self._pinch_active = True
+        self._last_pinch_t = time.monotonic()
+        self.set_zoom(self._pinch_base_zoom * float(scale), allow_switch=True)
+
+    def on_pinch_end(self, gesture, seq):
+        self._pinch_active = False
+        self._last_pinch_t = time.monotonic()
+
+    def on_scroll_zoom(self, widget, event):
+        if event.direction == Gdk.ScrollDirection.UP:
+            self.set_zoom(self.zoom * 1.15)
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            self.set_zoom(self.zoom / 1.15)
+        return True
+
+    def on_zoom_preset(self, btn, target_zoom):
+        self.set_zoom(target_zoom, allow_switch=True)
+
+    # --- Touch-to-Focus ---
     def on_tap_viewfinder(self, widget, event):
-        if self.view_rect is None:
+        # Ignore stray tap right after a two-finger pinch gesture
+        if self._pinch_active or (time.monotonic() - self._last_pinch_t) < 0.35:
+            return True
+        if not self.has_af_lens or self.view_rect is None:
             return True
         dx, dy, disp_w, disp_h = self.view_rect
         if disp_w <= 1 or disp_h <= 1:
@@ -977,18 +1263,22 @@ class ThorCameraApp(Gtk.Window):
         v = float(np.clip((event.y - dy) / disp_h, 0.06, 0.94))
         self.af_btn.set_label("AF: 点击对焦")
         self.focus_scale.set_sensitive(False)
-        self.af.trigger_tap(u, v, self.rotate_deg, show_reticle=True)
+        self.af.trigger_tap(u, v, self.rotate_deg, self._digital_zoom(), show_reticle=True)
         self.darea.queue_draw()
         return True
 
     def on_refocus_btn(self, btn):
+        if not self.has_af_lens:
+            return
         self.af_btn.set_label("AF: 点击对焦")
         self.focus_scale.set_sensitive(False)
         _, vu, vv, _, _, _, _ = self.af.get_overlay_info()
-        self.af.trigger_tap(vu, vv, self.rotate_deg, show_reticle=True)
+        self.af.trigger_tap(vu, vv, self.rotate_deg, self._digital_zoom(), show_reticle=True)
         self.darea.queue_draw()
 
     def on_toggle_af(self, btn):
+        if not self.has_af_lens:
+            return
         if not self.af.manual_mode:
             pos = self.af.get_target_lens()
             self.af.set_manual(True, pos)
@@ -999,9 +1289,11 @@ class ThorCameraApp(Gtk.Window):
             self.af.set_manual(False)
             btn.set_label("AF: 点击对焦")
             self.focus_scale.set_sensitive(False)
-            self.af.trigger_tap(0.5, 0.5, self.rotate_deg, show_reticle=True)
+            self.af.trigger_tap(0.5, 0.5, self.rotate_deg, self._digital_zoom(), show_reticle=True)
 
     def on_focus_infinity(self, btn):
+        if not self.has_af_lens:
+            return
         self.af.set_manual(True, INFINITY_LENS)
         self._sync_slider(INFINITY_LENS)
         self.af_btn.set_label("MF: 无穷远 ∞")
@@ -1012,6 +1304,7 @@ class ThorCameraApp(Gtk.Window):
             return
         self.af.set_manual_pos(scale.get_value())
 
+    # --- Pro Manual Mode ---
     def on_toggle_pro(self, btn):
         with self.ae_lock:
             self.manual_ae = not self.manual_ae
@@ -1055,7 +1348,10 @@ class ThorCameraApp(Gtk.Window):
     def on_shutter(self, btn):
         self.pending_capture = True
 
+    # --- Normal Video Recording ---
     def on_toggle_record(self, btn):
+        if self.meteor_active:
+            return
         with self.rec_lock:
             is_rec = self.recorder is not None and self.recorder.active
         if not is_rec:
@@ -1063,29 +1359,32 @@ class ThorCameraApp(Gtk.Window):
         else:
             threading.Thread(target=self._stop_recording_async, daemon=True).start()
 
-    def _start_recording(self):
-        # Downsample 2x if recording while in 12.6MP mode -> crisp 2048x1536 (2K!) at full speed
+    def _start_recording(self, out_path=None, with_audio=True):
         ds = 2 if self.actual_w >= 3840 else 1
         sw = self.actual_w // ds
         sh = self.actual_h // ds
-        out_path = os.path.join(VIDEO_DIR, datetime.now().strftime("VID_%Y%m%d_%H%M%S.mp4"))
-        rec = VideoRecorder(sw, sh, self.rotate_deg, out_path, with_audio=True, audio_gain_db=24)
+        if out_path is None:
+            out_path = os.path.join(VIDEO_DIR, datetime.now().strftime("VID_%Y%m%d_%H%M%S.mp4"))
+        rec = VideoRecorder(sw, sh, self.rotate_deg, out_path, with_audio=with_audio, audio_gain_db=24)
         try:
             rec.start()
         except Exception as e:
             self._set_status(f"录像启动失败: {e}")
-            return
+            return False
         with self.rec_lock:
             self.rec_downsample = ds
             self.recorder = rec
-        self.mode_btn.set_sensitive(False)
-        self.rot_btn.set_sensitive(False)
-        self.rec_btn.set_label("⏹ 停止")
-        ctx = self.rec_btn.get_style_context()
-        ctx.remove_class("rec")
-        ctx.add_class("rec-active")
-        audio_txt = "含增强麦克风" if rec.with_audio else "仅画面"
-        self._set_status(f"🔴 开始录像 ({rec.width}×{rec.height}, {audio_txt}) · 录像中仍可点击对焦")
+        if not self.meteor_active:
+            self.mode_btn.set_sensitive(False)
+            self.rot_btn.set_sensitive(False)
+            self.meteor_btn.set_sensitive(False)
+            self.rec_btn.set_label("⏹ 停止")
+            ctx = self.rec_btn.get_style_context()
+            ctx.remove_class("rec")
+            ctx.add_class("rec-active")
+            audio_txt = "含增强麦克风" if rec.with_audio else "仅画面"
+            self._set_status(f"🔴 开始录像 ({rec.width}×{rec.height}, {audio_txt}) · 录像中可缩放/对焦")
+        return True
 
     def _stop_recording_sync(self):
         with self.rec_lock:
@@ -1103,6 +1402,7 @@ class ThorCameraApp(Gtk.Window):
         def _finish_ui():
             self.mode_btn.set_sensitive(True)
             self.rot_btn.set_sensitive(True)
+            self.meteor_btn.set_sensitive(True)
             self.rec_btn.set_label("🔴 录像")
             ctx = self.rec_btn.get_style_context()
             ctx.remove_class("rec-active")
@@ -1122,6 +1422,156 @@ class ThorCameraApp(Gtk.Window):
 
         GLib.idle_add(_finish_ui)
 
+    # --- One-Tap PyTorch Meteor Loop Recording ---
+    def on_toggle_meteor(self, btn):
+        if not self.meteor_active:
+            threading.Thread(target=self._start_meteor_loop, daemon=True).start()
+        else:
+            threading.Thread(target=self._stop_meteor_loop, daemon=True).start()
+
+    def _start_meteor_loop(self):
+        os.makedirs(METEOR_DIR, exist_ok=True)
+        # Switch to 1x Main IMX989 if not already active
+        if self.active_role != "wide" and "wide" in self.cameras_by_role:
+            self.active_role = "wide"
+            self.zoom = 1.0
+            self.start_camera()
+        else:
+            self.zoom = 1.0
+
+        self._meteor_prev_ae = self.manual_ae
+        self._meteor_prev_mf = self.af.manual_mode
+
+        # Lock focus to infinity & night-sky exposure (unless user already set Pro Manual)
+        self.af.set_manual(True, INFINITY_LENS)
+        self._sync_slider(INFINITY_LENS)
+        if not self.manual_ae:
+            with self.ae_lock:
+                self.manual_ae = True
+                self.manual_exp_us = 30000
+                self.manual_gain = 32.0
+
+        self.meteor_active = True
+        self.meteor_seg_idx = 1
+        self.meteor_found = 0
+        self.meteor_deleted = 0
+        self.meteor_ring.clear()
+        self._meteor_rotating = False
+
+        def _ui_on():
+            self.meteor_btn.set_label("⏹ 停流星")
+            self.meteor_btn.get_style_context().add_class("meteor-on")
+            self.af_btn.set_label("MF: 无穷远 ∞")
+            self.mode_btn.set_sensitive(False)
+            self.rot_btn.set_sensitive(False)
+            self.rec_btn.set_sensitive(False)
+            self._update_zoom_pills()
+            return False
+        GLib.idle_add(_ui_on)
+
+        seg_path = os.path.join(METEOR_DIR, datetime.now().strftime("SEG_%Y%m%d_%H%M%S_0001.mp4"))
+        self.meteor_seg_start = time.monotonic()
+        self._start_recording(out_path=seg_path, with_audio=False)
+        self._set_status("☄️ 流星循环监测已启动 (10秒/段 · PyTorch 自动识别保留流星)")
+
+    def _rotate_meteor_segment(self):
+        try:
+            res = self._stop_recording_sync()
+            if res:
+                old_path, _, _, _ = res
+                self.meteor_ring.append(old_path)
+                while len(self.meteor_ring) > METEOR_KEEP_RECENT:
+                    evicted = self.meteor_ring.popleft()
+                    if os.path.exists(evicted):
+                        try:
+                            os.remove(evicted)
+                        except OSError:
+                            pass
+                threading.Thread(
+                    target=self._analyze_meteor_clip, args=(old_path,), daemon=True
+                ).start()
+            if self.meteor_active:
+                self.meteor_seg_idx += 1
+                seg_path = os.path.join(
+                    METEOR_DIR,
+                    datetime.now().strftime(f"SEG_%Y%m%d_%H%M%S_{self.meteor_seg_idx:04d}.mp4"),
+                )
+                self.meteor_seg_start = time.monotonic()
+                self._start_recording(out_path=seg_path, with_audio=False)
+        finally:
+            self._meteor_rotating = False
+
+    def _analyze_meteor_clip(self, clip_path):
+        if not os.path.exists(clip_path) or os.path.getsize(clip_path) < 4096:
+            try:
+                os.remove(clip_path)
+            except OSError:
+                pass
+            return
+        try:
+            streak_jpg = clip_path.replace(".mp4", "_streak.jpg")
+            p = subprocess.run(
+                [METEOR_DETECT_BIN, clip_path, "--threshold", str(METEOR_THRESHOLD),
+                 "--save-preview", streak_jpg, "--json"],
+                capture_output=True, text=True, timeout=30,
+            )
+            data = json.loads(p.stdout.strip().splitlines()[-1]) if p.stdout.strip() else {}
+            detected = bool(data.get("detected", False))
+            score = float(data.get("score", 0.0))
+        except Exception:
+            detected = False
+            score = 0.0
+
+        if detected:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            keep_mp4 = os.path.join(METEOR_DIR, f"METEOR_{ts}_s{int(score*100)}.mp4")
+            try:
+                shutil.move(clip_path, keep_mp4)
+                if os.path.exists(streak_jpg):
+                    shutil.move(streak_jpg, keep_mp4.replace(".mp4", "_streak.jpg"))
+                with open(keep_mp4.replace(".mp4", ".json"), "w") as jf:
+                    json.dump(data, jf, indent=2)
+                self.meteor_found += 1
+                self.last_saved = keep_mp4
+                self.last_saved_dir = METEOR_DIR
+            except OSError:
+                pass
+        else:
+            for pth in (clip_path, streak_jpg):
+                if os.path.exists(pth):
+                    try:
+                        os.remove(pth)
+                    except OSError:
+                        pass
+            self.meteor_deleted += 1
+
+    def _stop_meteor_loop(self):
+        self.meteor_active = False
+        res = self._stop_recording_sync()
+        if res:
+            old_path, _, _, _ = res
+            threading.Thread(
+                target=self._analyze_meteor_clip, args=(old_path,), daemon=True
+            ).start()
+        if not self._meteor_prev_ae:
+            with self.ae_lock:
+                self.manual_ae = False
+        if not self._meteor_prev_mf:
+            self.af.set_manual(False)
+
+        def _ui_off():
+            self.meteor_btn.set_label("☄️ 流星")
+            self.meteor_btn.get_style_context().remove_class("meteor-on")
+            self.mode_btn.set_sensitive(True)
+            self.rot_btn.set_sensitive(True)
+            self.rec_btn.set_sensitive(True)
+            self._update_zoom_pills()
+            self.status_lbl.set_text(
+                f"☄️ 流星监测已停止 · 共录制 {self.meteor_seg_idx} 段 · 捕获 {self.meteor_found} 颗 · 清理 {self.meteor_deleted} 段"
+            )
+            return False
+        GLib.idle_add(_ui_off)
+
     def on_cycle_mode(self, btn):
         self.mode_idx = (self.mode_idx + 1) % len(MODES)
         self.mode_btn.set_label(MODES[self.mode_idx][0])
@@ -1135,6 +1585,7 @@ class ThorCameraApp(Gtk.Window):
         subprocess.Popen(["xdg-open", self.last_saved_dir])
 
     def on_destroy(self, *args):
+        self.meteor_active = False
         self.stop_camera()
         Gtk.main_quit()
 

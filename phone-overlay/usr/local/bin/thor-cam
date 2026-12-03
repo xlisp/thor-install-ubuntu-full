@@ -387,13 +387,27 @@ class FFmpegRecorder:
         }
 
 
-class CameraEngine:
-    """Thread-safe IMX989 libcamera controller shared by CLI and HTTP server."""
+def classify_camera_id(cam_id):
+    cid = cam_id.lower()
+    if "ac15000" in cid and "i2c-bus@0" in cid:
+        return "ultra"
+    if "ac15000" in cid and "i2c-bus@1" in cid:
+        return "wide"
+    if "ac16000" in cid and "i2c-bus@0" in cid:
+        return "tele"
+    return "wide"
 
-    def __init__(self, width=4096, height=3072, rotate=90):
+
+class CameraEngine:
+    """Thread-safe multi-camera libcamera controller shared by CLI and HTTP server."""
+
+    def __init__(self, width=4096, height=3072, rotate=90, camera_role="wide"):
         self.req_w = width
         self.req_h = height
         self.rotate = rotate
+        self.camera_role = camera_role
+        self.available_cameras = []
+        self.has_af_lens = True
 
         self.cfg_lock = threading.Lock()
         self.ae_enable = True
@@ -480,12 +494,27 @@ class CameraEngine:
     def start(self):
         self.cm = lc.CameraManager.singleton()
         if not self.cm.cameras:
-            raise RuntimeError("No IMX989 camera found")
-        self.cam = self.cm.cameras[0]
+            raise RuntimeError("No camera found")
+        by_role = {}
+        for c in self.cm.cameras:
+            r = classify_camera_id(c.id)
+            if r not in by_role:
+                by_role[r] = c
+        self.available_cameras = sorted(by_role.keys())
+        if self.camera_role in by_role:
+            self.cam = by_role[self.camera_role]
+        elif self.camera_role == "wide":
+            self.cam = self.cm.cameras[0]
+        else:
+            raise RuntimeError(
+                f"Requested camera '{self.camera_role}' not available (found: {', '.join(self.available_cameras)})"
+            )
         self.cam.acquire()
+        self.has_af_lens = lc.controls.LensPosition in self.cam.controls
+        max_w, max_h = (4000, 3000) if self.camera_role in ("ultra", "tele") else (4096, 3072)
         cfg = self.cam.generate_configuration([lc.StreamRole.Viewfinder])
         sc = cfg.at(0)
-        sc.size = lc.Size(self.req_w, self.req_h)
+        sc.size = lc.Size(min(self.req_w, max_w), min(self.req_h, max_h))
         sc.pixel_format = lc.PixelFormat("XRGB8888")
         cfg.validate()
         self.cam.configure(cfg)
@@ -506,6 +535,7 @@ class CameraEngine:
             r.add_buffer(self.stream, buf)
             self.requests.append(r)
 
+        self.cm.get_ready_requests()
         self.cam.start()
         for r in self.requests:
             self._apply(r)
@@ -545,8 +575,12 @@ class CameraEngine:
             self.cam = None
 
     def _apply(self, req):
-        req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
-        req.set_control(lc.controls.LensPosition, float(self.af.get_lens()))
+        if self.has_af_lens:
+            try:
+                req.set_control(lc.controls.AfMode, lc.controls.AfModeEnum.Manual)
+                req.set_control(lc.controls.LensPosition, float(self.af.get_lens()))
+            except Exception:
+                pass
         with self.cfg_lock:
             ae_en = self.ae_enable
             exp_us = self.exposure_us
@@ -908,6 +942,7 @@ def make_http_handler(engine):
 
 
 def add_common_camera_args(p, default_size="4096x3072"):
+    p.add_argument("--camera", choices=["wide", "ultra", "tele"], default="wide", help="Camera lens: wide (1x IMX989), ultra (0.5x IMX586), tele (5x IMX586)")
     p.add_argument("--size", type=parse_size, default=parse_size(default_size), help=f"Stream WxH (default {default_size})")
     p.add_argument("--rotate", type=int, default=90, choices=[0, 90, 180, 270], help="Output rotation degrees (default 90)")
     p.add_argument("--exposure", type=int, default=None, help="Manual shutter exposure in microseconds (e.g. 10000 = 10ms)")
@@ -948,7 +983,7 @@ def apply_cli_controls(engine, args):
 
 def cmd_photo(args):
     w, h = args.size
-    engine = CameraEngine(w, h, args.rotate)
+    engine = CameraEngine(w, h, args.rotate, camera_role=args.camera)
     engine.start()
     try:
         apply_cli_controls(engine, args)
@@ -995,7 +1030,7 @@ def cmd_photo(args):
 
 def cmd_video(args):
     w, h = args.size
-    engine = CameraEngine(w, h, args.rotate)
+    engine = CameraEngine(w, h, args.rotate, camera_role=args.camera)
     stop_flag = threading.Event()
 
     def _on_sig(signum, frame):
@@ -1044,7 +1079,7 @@ def cmd_video(args):
 
 def cmd_serve(args):
     w, h = args.size
-    engine = CameraEngine(w, h, args.rotate)
+    engine = CameraEngine(w, h, args.rotate, camera_role=args.camera)
     engine.keep_latest = True
     engine.start()
     apply_cli_controls(engine, args)
@@ -1097,7 +1132,7 @@ def cmd_meteor(args):
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
 
-    engine = CameraEngine(w, h, args.rotate)
+    engine = CameraEngine(w, h, args.rotate, camera_role=args.camera)
     engine.start()
 
     # Analysis queue + worker thread (PyTorch detector runs in background without dropping frames)

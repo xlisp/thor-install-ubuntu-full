@@ -28,7 +28,9 @@
 > - **USB OTG 外设**：已打通 Type-C UCSI 自动主从切换，插 U 盘自动挂载 `/media/ubuntu/`、直连 ESP32 串口免权限、切回电脑自动恢复 USB 调试网卡；
 > - **基础硬件全通**：UFS（221 GB）、触摸屏（STM FTM5）、WiFi（QCA6490 `ath11k`）、电池/充电（ADSP `battmgr`）、Windows 免驱 USB RNDIS 网络与串口（`ssh root@169.254.42.1` / `COM7`）、ADB TCP 5555、触控软键盘（`onboard` + 顶栏一键 ⌨ 切换按钮）均已实机稳定可用，且已为 Slot B 写入 GPT `successful=1` 防回退保护。
 >
-> - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B，默认原生 GPU+OLED）：`.\scripts\flash-thor.ps1`（如需回退 `simpledrm` 传 `-Display SimpleDRM`）
+> - 快速安全重刷内核（保留 Ubuntu 数据，仅刷 Slot B，默认原生 GPU+OLED）：
+>   - **macOS**：`./scripts/flash-thor-macos.sh`（刷完自动回标 `successful_boot=1`；如需回退 `simpledrm` 传 `--display simpledrm`，全量重装传 `--mode full`，仅补标永不回退传 `--mark-only`）
+>   - **Windows**：`.\scripts\flash-thor.ps1`（如需回退 `simpledrm` 传 `-Display SimpleDRM`）
 > - 完整点亮排坑记录、校验值与重装手册见：**[BRINGUP-RECORD.md](BRINGUP-RECORD.md)**
 > - 底层原理专题文档（启动全链路 / USB 自举 / 电源管理 / **GPU+OLED** / **USB OTG** / **5G 蜂窝流量**）见：**[docs/README.md](docs/README.md)**
 > - 手机端全部自定义脚本与配置文件已归档在 **[phone-overlay/](phone-overlay/)**，自动化脚本见 **[scripts/](scripts/)**。

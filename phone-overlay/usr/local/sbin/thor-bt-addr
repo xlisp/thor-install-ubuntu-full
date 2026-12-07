@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Set Xiaomi 12S Ultra (thor) factory Bluetooth public address before bluetoothd starts.
+set -euo pipefail
+
+BDADDR="${THOR_BT_ADDR:-44:71:47:07:69:B0}"
+
+for _ in $(seq 1 50); do
+    [ -d /sys/class/bluetooth/hci0 ] && break
+    sleep 0.1
+done
+[ -d /sys/class/bluetooth/hci0 ] || exit 0
+
+CUR="$(btmgmt --index 0 info 2>/dev/null | awk '/addr / {print toupper($2); exit}')"
+if [ -n "$CUR" ] && [ "$CUR" != "00:00:00:00:5A:AD" ] && [ "$CUR" != "00:00:00:00:00:00" ]; then
+    exit 0
+fi
+
+btmgmt --index 0 power off >/dev/null 2>&1 || true
+btmgmt --index 0 public-addr "$BDADDR" >/dev/null 2>&1 || true

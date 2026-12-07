@@ -1,0 +1,12 @@
+[Unit]
+Description=Set Xiaomi 12S Ultra (thor) Bluetooth Factory BD_ADDR
+Before=bluetooth.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/thor-bt-addr
+RemainAfterExit=yes
+
+[Install]
+WantedBy=bluetooth.target multi-user.target

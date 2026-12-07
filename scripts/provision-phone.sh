@@ -125,7 +125,7 @@ systemctl enable thor-speaker-protection.service
 systemctl enable thor-voice-call.service
 systemctl enable thor-adbd.service
 systemctl enable NetworkManager
-systemctl enable bluetooth.service upower.service 2>/dev/null || true
+systemctl enable thor-bt-addr.service bluetooth.service upower.service 2>/dev/null || true
 systemctl enable phosh.service
 systemctl disable lightdm.service 2>/dev/null || true
 systemctl disable 81voltd.service 2>/dev/null || true

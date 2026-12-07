@@ -1,0 +1,35 @@
+{
+  "name": "$device",
+  "parent-name": "default",
+  "profiles": [
+    {
+      "name": "quiet",
+      "feedbacks": [
+        {
+          "event-name" : "notification-new-generic",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.8, 0.0, 0.8 ],
+          "durations"  : [ 80, 180, 80 ]
+        },
+        {
+          "event-name" : "key-pressed",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.6 ],
+          "durations"  : [ 18 ]
+        },
+        {
+          "event-name" : "button-pressed",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.6 ],
+          "durations"  : [ 18 ]
+        },
+        {
+          "event-name" : "button-released",
+          "type"       : "VibraPattern",
+          "magnitudes" : [ 0.4 ],
+          "durations"  : [ 12 ]
+        }
+      ]
+    }
+  ]
+}

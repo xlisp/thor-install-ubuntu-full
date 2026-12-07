@@ -22,6 +22,7 @@ cp "$REPO/output/panel-xiaomi-l1-38-0c-0a.c" "$SRC/drivers/gpu/drm/panel/panel-x
 cp "$REPO/output/imx989.c" "$SRC/drivers/media/i2c/imx989.c"
 cp "$REPO/output/imx586.c" "$SRC/drivers/media/i2c/imx586.c"
 cp "$REPO/output/ov32c.c" "$SRC/drivers/media/i2c/ov32c.c"
+cp "$REPO/output/aw8697.c" "$SRC/drivers/input/misc/aw8697.c"
 [ -f "$REPO/output/patches/dsi_host.c" ] && cp "$REPO/output/patches/dsi_host.c" "$SRC/drivers/gpu/drm/msm/dsi/dsi_host.c"
 [ -f "$REPO/output/patches/dsi_phy_7nm.c" ] && cp "$REPO/output/patches/dsi_phy_7nm.c" "$SRC/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c"
 
@@ -41,6 +42,13 @@ fi
 if ! grep -q 'asahi-kasei,ak7316' "$SRC/drivers/media/i2c/ak7375.c"; then
     patch -d "$SRC" -p1 < "$REPO/output/patches/ak7375-add-ak7316.patch"
 fi
+if ! grep -q '"xiaomi,thor"' "$SRC/drivers/power/supply/qcom_battmgr.c"; then
+    patch -d "$SRC" -p1 < "$REPO/output/patches/qcom-battmgr-thor.patch"
+fi
+if ! grep -q "config INPUT_AW8697" "$SRC/drivers/input/misc/Kconfig"; then
+    git -C "$SRC" checkout -- drivers/input/misc/Kconfig drivers/input/misc/Makefile 2>/dev/null || true
+    patch -d "$SRC" -p1 < "$REPO/output/patches/aw8697-kconfig-makefile.patch"
+fi
 grep -q "sm8475-xiaomi-thor.dtb" "$SRC/arch/arm64/boot/dts/qcom/Makefile" || \
     echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-thor.dtb' >> "$SRC/arch/arm64/boot/dts/qcom/Makefile"
 
@@ -55,7 +63,8 @@ echo "=== 3. Verify critical camera/system configs ==="
 for sym in CONFIG_MFD_QCOM_PM8008=y CONFIG_REGULATOR_QCOM_PM8008=y CONFIG_I2C_QCOM_CCI=y \
            CONFIG_VIDEO_QCOM_CAMSS=y CONFIG_VIDEO_IMX989=y CONFIG_VIDEO_AK7375=y \
            CONFIG_EEPROM_AT24=y CONFIG_UDMABUF=y CONFIG_DMABUF_HEAPS_SYSTEM=y \
-           CONFIG_DRM_MSM=y CONFIG_QCOM_IPA=y CONFIG_SND_SOC_SC8280XP=y; do
+           CONFIG_DRM_MSM=y CONFIG_QCOM_IPA=y CONFIG_SND_SOC_SC8280XP=y \
+           CONFIG_INPUT_FF_MEMLESS=y CONFIG_INPUT_AW8697=y; do
     if ! grep -qxF "$sym" "$BUILD/.config"; then
         echo "ERROR: $sym was LOST after olddefconfig!"
         grep "${sym%%=*}" "$BUILD/.config" || true

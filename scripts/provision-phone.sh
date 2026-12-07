@@ -34,6 +34,7 @@ apt-get install -y --no-install-recommends \
     gnome-console nautilus xwayland kbd grim \
     xdg-desktop-portal-gtk xdg-desktop-portal-wlr \
     feedbackd-device-themes sound-theme-phosh \
+    bluez rfkill libspa-0.2-bluetooth \
     network-manager \
     at-spi2-core gir1.2-atspi-2.0 python3-gi gir1.2-gtk-3.0 \
     fonts-wqy-microhei fonts-dejavu-core \
@@ -45,7 +46,7 @@ apt-get install -y --no-install-recommends \
     rmtfs tqftpserv qrtr-tools modemmanager libqmi-utils mobile-broadband-provider-info \
     alsa-utils alsa-ucm-conf m4 libnotify-bin dbus-user-session
 
-usermod -aG feedbackd ubuntu 2>/dev/null || true
+usermod -aG feedbackd,bluetooth ubuntu 2>/dev/null || true
 
 echo "=== 3. Deploy phone-overlay files ==="
 cp -a "$OVERLAY/." /
@@ -96,6 +97,21 @@ if [ -d "$FW_DIR" ]; then
     fi
 fi
 
+# Bluetooth firmware (QCA6490 / WCN6855) from bluetooth_b partition
+if [ ! -f /lib/firmware/qca/thor/hpbtfw21.tlv ] && [ -e /dev/disk/by-partlabel/bluetooth_b ]; then
+    mkdir -p /tmp/mnt_bt_prov /lib/firmware/qca/thor
+    if mount -o ro /dev/disk/by-partlabel/bluetooth_b /tmp/mnt_bt_prov 2>/dev/null; then
+        cp -a /tmp/mnt_bt_prov/image/hpbtfw21.tlv /tmp/mnt_bt_prov/image/hpnv21* /lib/firmware/qca/thor/ 2>/dev/null || true
+        cp -a /tmp/mnt_bt_prov/image/hpbtfw21.tlv /tmp/mnt_bt_prov/image/hpnv21* /lib/firmware/qca/ 2>/dev/null || true
+        umount /tmp/mnt_bt_prov
+    fi
+    rmdir /tmp/mnt_bt_prov 2>/dev/null || true
+fi
+if [ -f /etc/bluetooth/main.conf ]; then
+    sed -i 's/^#AutoEnable=true/AutoEnable=true/' /etc/bluetooth/main.conf
+    sed -i 's/^#FastConnectable = false/FastConnectable = true/' /etc/bluetooth/main.conf
+fi
+
 echo "=== 5. Enable systemd services ==="
 systemctl daemon-reload
 udevadm control --reload-rules 2>/dev/null || true
@@ -109,6 +125,7 @@ systemctl enable thor-speaker-protection.service
 systemctl enable thor-voice-call.service
 systemctl enable thor-adbd.service
 systemctl enable NetworkManager
+systemctl enable bluetooth.service upower.service 2>/dev/null || true
 systemctl enable phosh.service
 systemctl disable lightdm.service 2>/dev/null || true
 systemctl disable 81voltd.service 2>/dev/null || true

@@ -1,9 +1,12 @@
+[org.gnome.desktop.interface:Phosh]
+show-battery-percentage=true
+
 [org.gnome.desktop.session:Phosh]
-idle-delay=uint32 0
+idle-delay=uint32 120
 
 [org.gnome.desktop.screensaver:Phosh]
-lock-enabled=false
-idle-activation-enabled=false
+lock-enabled=true
+idle-activation-enabled=true
 
 [org.gnome.settings-daemon.plugins.power:Phosh]
 ambient-enabled=false

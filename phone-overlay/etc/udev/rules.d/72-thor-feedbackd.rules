@@ -1,0 +1,2 @@
+# Awinic AW8697 X-axis linear motor on Xiaomi 12S Ultra (thor)
+SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="input", ATTRS{name}=="aw8697-haptics", TAG+="uaccess", GROUP="feedbackd", MODE="0660", ENV{FEEDBACKD_TYPE}="vibra"

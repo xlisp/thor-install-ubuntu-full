@@ -66,6 +66,7 @@ update-desktop-database /home/ubuntu/.local/share/applications 2>/dev/null || tr
 echo "=== 3b. Configure 10G swapfile and Mesa/Wayland UBWC workaround ==="
 grep -q '^FD_MESA_DEBUG=' /etc/environment 2>/dev/null || echo 'FD_MESA_DEBUG=noubwc' >> /etc/environment
 grep -q '^WLR_DRM_NO_MODIFIERS=' /etc/environment 2>/dev/null || echo 'WLR_DRM_NO_MODIFIERS=1' >> /etc/environment
+grep -q '^GMOBILE_DT_COMPATIBLES=' /etc/environment 2>/dev/null || echo 'GMOBILE_DT_COMPATIBLES=xiaomi,daisy' >> /etc/environment
 if [ ! -f /swapfile ]; then
     fallocate -l 10G /swapfile
     chmod 600 /swapfile

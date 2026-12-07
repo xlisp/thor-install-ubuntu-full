@@ -1,46 +1,27 @@
 #!/bin/sh
-export DISPLAY="${DISPLAY:-:0.0}"
-export XAUTHORITY="${XAUTHORITY:-/home/ubuntu/.Xauthority}"
+# Toggle/show/hide Phosh on-screen keyboard (sm.puri.OSK0 / phosh-osk-stevia)
+ACTION="${1:---toggle}"
 
 if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
-    SESS_PID=$(pgrep -u "$(id -u)" -n xfce4-session 2>/dev/null || true)
-    if [ -n "$SESS_PID" ] && [ -r "/proc/$SESS_PID/environ" ]; then
-        DBUS_VAL=$(tr '\0' '\n' < "/proc/$SESS_PID/environ" | grep '^DBUS_SESSION_BUS_ADDRESS=' | head -n1 | cut -d= -f2-)
-        [ -n "$DBUS_VAL" ] && export DBUS_SESSION_BUS_ADDRESS="$DBUS_VAL"
-    fi
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 fi
 
-ACTION="ToggleVisible"
-case "${1:-}" in
-    --show|show) ACTION="Show" ;;
-    --hide|hide) ACTION="Hide" ;;
-    --toggle|toggle|"") ACTION="ToggleVisible" ;;
-esac
-
-dbus_ready() {
-    dbus-send --session --print-reply --dest=org.onboard.Onboard \
-        /org/onboard/Onboard/Keyboard \
-        org.freedesktop.DBus.Properties.Get \
-        string:org.onboard.Onboard.Keyboard string:Visible >/dev/null 2>&1
+get_visible() {
+    busctl --user get-property sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 Visible 2>/dev/null | awk '{print $2}'
 }
 
-if ! dbus_ready; then
-    nohup onboard >/dev/null 2>&1 </dev/null &
-    i=0
-    while [ $i -lt 40 ]; do
-        dbus_ready && break
-        sleep 0.1
-        i=$((i + 1))
-    done
-    [ "$ACTION" = "ToggleVisible" ] && ACTION="Show"
-fi
+set_visible() {
+    busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b "$1" >/dev/null 2>&1
+}
 
-# Ensure auto-show is never paused by hardware key events
-dbus-send --session --type=method_call --dest=org.onboard.Onboard \
-    /org/onboard/Onboard/Keyboard \
-    org.freedesktop.DBus.Properties.Set \
-    string:org.onboard.Onboard.Keyboard string:AutoShowPaused variant:boolean:false >/dev/null 2>&1 || true
-
-dbus-send --session --type=method_call --dest=org.onboard.Onboard \
-    /org/onboard/Onboard/Keyboard \
-    "org.onboard.Onboard.Keyboard.${ACTION}" >/dev/null 2>&1
+case "$ACTION" in
+    --show|show) set_visible true ;;
+    --hide|hide) set_visible false ;;
+    *)
+        if [ "$(get_visible)" = "true" ]; then
+            set_visible false
+        else
+            set_visible true
+        fi
+        ;;
+esac

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=短信
+Comment=收发手机短信（支持中文）
+Icon=mail-message-new
+Exec=/usr/local/bin/thor-sms-ui
+Terminal=false
+Categories=Network;InstantMessaging;
+X-Purism-FormFactor=Workstation;Mobile;

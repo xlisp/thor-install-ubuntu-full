@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=5G 移动数据
+Icon=network-cellular
+Exec=/usr/local/bin/thor-5g-ui
+Terminal=false
+Categories=Settings;Network;
+X-Purism-FormFactor=Workstation;Mobile;

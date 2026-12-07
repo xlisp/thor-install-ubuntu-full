@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=相机
+Comment=Sony IMX989 1英寸主摄拍照与自动对焦
+Icon=camera-photo
+Exec=/usr/local/bin/thor-camera-ui
+Terminal=false
+Categories=AudioVideo;Photography;
+X-Purism-FormFactor=Workstation;Mobile;

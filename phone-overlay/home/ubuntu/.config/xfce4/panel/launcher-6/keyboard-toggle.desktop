@@ -1,8 +1,0 @@
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=软键盘 (显示/隐藏)
-Comment=点击弹出或隐藏触摸键盘
-Icon=input-keyboard
-Exec=/usr/local/bin/thor-toggle-kb
-Terminal=false

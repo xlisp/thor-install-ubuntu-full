@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=电话
+Comment=5G VoNR / VoLTE 语音通话与拨号
+Icon=call-start
+Exec=/usr/local/bin/thor-phone-ui
+Terminal=false
+Categories=Network;Telephony;
+X-Purism-FormFactor=Workstation;Mobile;

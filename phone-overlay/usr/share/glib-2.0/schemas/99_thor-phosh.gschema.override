@@ -1,0 +1,26 @@
+[org.gnome.desktop.session:Phosh]
+idle-delay=uint32 0
+
+[org.gnome.desktop.screensaver:Phosh]
+lock-enabled=false
+idle-activation-enabled=false
+
+[org.gnome.settings-daemon.plugins.power:Phosh]
+ambient-enabled=false
+idle-dim=false
+power-button-action='nothing'
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
+
+[sm.puri.phosh:Phosh]
+app-filter-mode=@as []
+enable-suspend=false
+favorites=['thor-phone.desktop', 'thor-sms.desktop', 'thor-camera.desktop', 'org.gnome.Console.desktop']
+force-adaptive=['thor-camera.desktop', 'thor-phone.desktop', 'thor-sms.desktop', 'thor-wifi.desktop', 'thor-5g.desktop', 'thor-chrome.desktop', 'thor-gmap.desktop']
+
+[sm.puri.phosh.lockscreen:Phosh]
+require-unlock=false
+
+[sm.puri.phoc:Phosh]
+auto-maximize=true
+scale-to-fit=true

@@ -3,5 +3,5 @@ Version=1.0
 Type=Application
 Name=终端
 Icon=utilities-terminal
-Exec=xfce4-terminal
+Exec=kgx
 Terminal=false

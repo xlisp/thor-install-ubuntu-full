@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=RustDesk
-Comment=Remote Desktop (Default Startup App)
-Exec=sh -c "sleep 2; exec rustdesk"
-Icon=rustdesk
-Terminal=false
-X-GNOME-Autostart-enabled=true

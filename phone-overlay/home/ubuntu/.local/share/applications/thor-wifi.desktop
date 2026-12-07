@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=WiFi 连接
+Icon=network-wireless
+Exec=/usr/local/bin/thor-wifi-ui
+Terminal=false
+Categories=Settings;Network;
+X-Purism-FormFactor=Workstation;Mobile;

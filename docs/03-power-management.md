@@ -146,11 +146,10 @@ Linux 怎么知道 `ldoc10`、`ldoc9` 在 RPMh 硬件邮箱里的地址是多少
 
 ---
 
-## 8. 第六层：当前功耗现状与后续优化方向
+## 8. 第六层：当前功耗现状与优化进展
 
-诚实说明当前的电源管理状态：
-- **现在（`simpledrm` 日常可用版）**：为了保住 ABL 点亮的屏幕，内核挂着 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused`，且屏幕始终常亮（`consoleblank=0`），CPU/外设不会进入深度休眠，因此**待机功耗高于原厂 Android**（适合插电折腾、终端/开发把玩）。
-- **后续完善路线**（当我们回头攻克原生 Adreno 730 GPU + 120Hz OLED 面板之后）：
-  1. 面板由主线 `panel-xiaomi-l1-38-0c-0a` 正式接管供电、背光（DCS `0x51` 调光与息屏关闭）和 `MMCX` / `DISPCC` 投票；
-  2. 即可**安全移除** `clk_ignore_unused`、`pd_ignore_unused`、`regulator_ignore_unused` 与 `consoleblank=0`；
-  3. 配合主线 `cpuidle`、动态调频（`cpufreq`）和 `suspend-to-idle (s2idle)`，息屏后自动关面板、降频断域，手机就能拥有真正实用的续航时间。
+- **早期 `simpledrm` 阶段**：为了保住 ABL 点亮的屏幕，内核挂着 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink.sync_state=strict`，且屏幕常亮，待机功耗较高。
+- **当前原生 GPU + OLED 阶段（已完成用户态/运行时功耗优化）**：
+  1. 已定位息屏待机 1 小时掉电 20% 的 5 大根因（`1dfa000.crypto` 阻塞 `interconnect-1` 导致 LPDDR5 锁死 `INT_MAX`、`gmap`/GeoClue/GNSS 后台轮询、`rustdesk` 0.5s D-Bus 风暴、8 核/GPU/重型服务开机常驻及 Phosh 未开休眠）；
+  2. 已上线 **`thor-power`** 命令行工具与开机默认低功耗服务 `thor-power.service`（日常低功耗默认启动，跑 Ollama 大模型与开发时执行 `thor-power perf` 一键满血），详见 **[10-power-optimization-and-thor-power.md](10-power-optimization-and-thor-power.md)**；
+  3. **后续深度休眠路线**：下次重编 DRM 专用 `vendor_boot` 时移除 `clk_ignore_unused`/`pd_ignore_unused`/`regulator_ignore_unused` 并改回 `fw_devlink.sync_state=timeout`，内建 `CONFIG_QCOM_STATS=y`/`CONFIG_RTC_DRV_PM8XXX=y`/`CONFIG_CRYPTO_DEV_QCE=y`，验证息屏 `s2idle` 自动休眠与来电/电源键唤醒。

@@ -1,0 +1,453 @@
+#!/usr/bin/env bash
+# thor-power: Power & Performance Profile Manager for Xiaomi 12S Ultra (SM8475 thor)
+#
+# Modes:
+#   low   (default) - Daily battery-saving mode (DDR sync, 5 cores capped, GPU capped,
+#                     PCIe ASPM powersave, UFS fast hibern8, stops heavy dev/AI daemons)
+#   perf            - High-performance mode for LLM (Ollama) & development
+#                     (all 8 cores unlocked up to 3.19GHz, GPU 900MHz, starts ollama/
+#                      rustdesk/nginx/thor-adbd, Wi-Fi low-latency)
+#   turbo           - Max locked clocks (perf + CPU performance governor)
+
+set -euo pipefail
+
+STATE_DIR="/run/thor-power"
+STATE_FILE="$STATE_DIR/mode"
+BAT_DIR="/sys/class/power_supply/qcom-battmgr-bat"
+USB_DIR="/sys/class/power_supply/qcom-battmgr-usb"
+GPU_DIR="/sys/class/devfreq/3d00000.gpu"
+UFS_DEV="/sys/bus/platform/devices/1d84000.ufshc"
+UFS_DF="/sys/class/devfreq/1d84000.ufshc"
+
+HEAVY_SERVICES=(ollama.service rustdesk.service nginx.service thor-adbd.service)
+
+usage() {
+    cat <<'EOF'
+Usage: thor-power [command]
+
+Commands:
+  status                 Show current mode, battery health, live power, CPU/GPU/DDR/services (default)
+  low | eco | off        Switch to low-power daily mode (boot default)
+  perf | high | on | dev Switch to high-performance mode (LLM / Ollama / compiling / dev)
+  turbo | max            Switch to max locked-frequency mode (benchmark / peak burst)
+  toggle                 Toggle between low and perf modes
+  watch [sec]            Live power/battery/temp monitor (default: 2s)
+  gps [on|off|status]    Control ModemManager GNSS/GPS gathering
+  bt  [on|off|status]    Control Bluetooth radio
+  help                   Show this help
+EOF
+}
+
+need_root() {
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        exec sudo /usr/local/bin/thor-power "$@"
+    fi
+}
+
+write_sysfs() {
+    local path="$1" val="$2"
+    if [ -w "$path" ]; then
+        printf '%s' "$val" > "$path" 2>/dev/null || true
+    fi
+}
+
+write_sysfs_ln() {
+    local path="$1" val="$2"
+    if [ -w "$path" ]; then
+        echo "$val" > "$path" 2>/dev/null || true
+    fi
+}
+
+sync_interconnects() {
+    # Release boot-time INT_MAX DDR/NoC floor left pending by unbound 1dfa000.crypto
+    # under fw_devlink.sync_state=strict. Note: kernel state_synced_store uses strcmp("1", buf)
+    # with NO trailing newline!
+    for dev in /sys/devices/platform/soc@0/1700000.interconnect /sys/bus/platform/devices/interconnect-1; do
+        if [ -f "$dev/state_synced" ] && [ "$(cat "$dev/state_synced" 2>/dev/null)" = "0" ]; then
+            printf '1' > "$dev/state_synced" 2>/dev/null || true
+        fi
+    done
+}
+
+get_wifi_iface() {
+    iw dev 2>/dev/null | awk '/Interface/{print $2; exit}' || true
+}
+
+apply_low() {
+    sync_interconnects
+
+    # 1. Stop heavy AI/dev background services (keep SSH, 5G/Wi-Fi, Phone/SMS, Phosh intact)
+    for svc in "${HEAVY_SERVICES[@]}"; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            systemctl stop "$svc" 2>/dev/null || true
+        fi
+    done
+
+    # 2. Disable lingering GPS gathering if active (GeoClue still enables on demand)
+    if command -v mmcli >/dev/null 2>&1; then
+        local loc_en
+        loc_en="$(mmcli -m any --location-status 2>/dev/null | awk -F: '/enabled:/{print $2}' || true)"
+        if echo "$loc_en" | grep -q "gps-nmea"; then
+            mmcli -m any --location-disable-gps-nmea >/dev/null 2>&1 || true
+        fi
+        if echo "$loc_en" | grep -q "gps-raw"; then
+            mmcli -m any --location-disable-gps-raw >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # 3. CPU: keep 4x Little (0-3) + 1x Big (4) online; offline 2x Big (5-6) + 1x Prime X2 (7)
+    for c in 0 1 2 3 4; do
+        [ -f "/sys/devices/system/cpu/cpu$c/online" ] && write_sysfs_ln "/sys/devices/system/cpu/cpu$c/online" 1
+    done
+    for c in 5 6 7; do
+        [ -f "/sys/devices/system/cpu/cpu$c/online" ] && write_sysfs_ln "/sys/devices/system/cpu/cpu$c/online" 0
+    done
+
+    # Cap Little & Big clocks to efficiency sweet spot (smooth Phosh UI without 2-3.2GHz spikes)
+    if [ -d /sys/devices/system/cpu/cpufreq/policy0 ]; then
+        write_sysfs_ln /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
+        write_sysfs_ln /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 300000
+        write_sysfs_ln /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 1324800
+    fi
+    if [ -d /sys/devices/system/cpu/cpufreq/policy4 ]; then
+        write_sysfs_ln /sys/devices/system/cpu/cpufreq/policy4/scaling_governor schedutil
+        write_sysfs_ln /sys/devices/system/cpu/cpufreq/policy4/scaling_min_freq 633600
+        write_sysfs_ln /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 1209600
+    fi
+
+    # 4. GPU: cap at 364 MHz (ample for 60Hz Phosh OLED UI)
+    if [ -d "$GPU_DIR" ]; then
+        write_sysfs_ln "$GPU_DIR/governor" simple_ondemand
+        write_sysfs_ln "$GPU_DIR/min_freq" 220000000
+        write_sysfs_ln "$GPU_DIR/max_freq" 364000000
+    fi
+
+    # 5. UFS aggressive clock gating & fast auto-hibern8 (5ms)
+    write_sysfs_ln "$UFS_DEV/clkgate_enable" 1
+    write_sysfs_ln "$UFS_DEV/clkgate_delay_ms" 10
+    write_sysfs_ln "$UFS_DEV/auto_hibern8" 5000
+    if [ -d "$UFS_DF" ]; then
+        write_sysfs_ln "$UFS_DF/min_freq" 75000000
+        write_sysfs_ln "$UFS_DF/max_freq" 300000000
+    fi
+
+    # 6. PCIe ASPM powersave + Wi-Fi power save
+    write_sysfs_ln /sys/module/pcie_aspm/parameters/policy powersave
+    local wifi
+    wifi="$(get_wifi_iface)"
+    [ -n "$wifi" ] && iw dev "$wifi" set power_save on 2>/dev/null || true
+
+    # 7. Reduce background disk writeback wakeups (15s)
+    sysctl -w vm.dirty_writeback_centisecs=1500 >/dev/null 2>&1 || true
+
+    mkdir -p "$STATE_DIR"
+    echo "low" > "$STATE_FILE"
+    echo "[thor-power] Switched to LOW-POWER mode (5 cores <=1.32GHz, GPU <=364MHz, DDR synced, heavy services stopped)."
+}
+
+apply_perf() {
+    local mode="${1:-perf}"
+    local gov="schedutil"
+    [ "$mode" = "turbo" ] && gov="performance"
+
+    sync_interconnects
+
+    # 1. Bring ALL 8 cores online (4x A510 + 3x A710 + 1x X2)
+    for c in 1 2 3 4 5 6 7; do
+        [ -f "/sys/devices/system/cpu/cpu$c/online" ] && write_sysfs_ln "/sys/devices/system/cpu/cpu$c/online" 1
+    done
+    sleep 0.1
+
+    # 2. Unlock full hardware frequencies on all 3 clusters
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$p" ] || continue
+        local hwmin hwmax
+        hwmin="$(cat "$p/cpuinfo_min_freq")"
+        hwmax="$(cat "$p/cpuinfo_max_freq")"
+        write_sysfs_ln "$p/scaling_governor" "$gov"
+        write_sysfs_ln "$p/scaling_max_freq" "$hwmax"
+        write_sysfs_ln "$p/scaling_min_freq" "$hwmin"
+    done
+
+    # 3. Unlock full Adreno 730 GPU (up to 900 MHz)
+    if [ -d "$GPU_DIR" ]; then
+        write_sysfs_ln "$GPU_DIR/governor" simple_ondemand
+        write_sysfs_ln "$GPU_DIR/max_freq" 900000000
+        if [ "$mode" = "turbo" ]; then
+            write_sysfs_ln "$GPU_DIR/min_freq" 580000000
+        else
+            write_sysfs_ln "$GPU_DIR/min_freq" 220000000
+        fi
+    fi
+
+    # 4. UFS low-latency defaults for compiling / loading LLM weights
+    write_sysfs_ln "$UFS_DEV/clkgate_enable" 1
+    write_sysfs_ln "$UFS_DEV/clkgate_delay_ms" 150
+    write_sysfs_ln "$UFS_DEV/auto_hibern8" 150000
+
+    # 5. PCIe & Wi-Fi low latency for SSH / RustDesk / dev
+    write_sysfs_ln /sys/module/pcie_aspm/parameters/policy default
+    local wifi
+    wifi="$(get_wifi_iface)"
+    [ -n "$wifi" ] && iw dev "$wifi" set power_save off 2>/dev/null || true
+
+    # 6. Default VM writeback
+    sysctl -w vm.dirty_writeback_centisecs=500 >/dev/null 2>&1 || true
+
+    # 7. Start AI / dev services (ollama, rustdesk, nginx, thor-adbd)
+    for svc in "${HEAVY_SERVICES[@]}"; do
+        if systemctl list-unit-files "$svc" --no-legend 2>/dev/null | grep -q "$svc"; then
+            systemctl start "$svc" 2>/dev/null || true
+        fi
+    done
+
+    mkdir -p "$STATE_DIR"
+    echo "$mode" > "$STATE_FILE"
+    if [ "$mode" = "turbo" ]; then
+        echo "[thor-power] Switched to TURBO mode (all 8 cores LOCKED at max 2.02/2.75/3.19GHz, GPU 580-900MHz, dev/LLM services started)."
+    else
+        echo "[thor-power] Switched to PERF mode (all 8 cores unlocked up to 3.19GHz, GPU 900MHz, ollama/rustdesk/nginx/adbd started)."
+    fi
+}
+
+current_mode() {
+    if [ -f "$STATE_FILE" ]; then
+        cat "$STATE_FILE"
+    else
+        local c7="0"
+        [ -f /sys/devices/system/cpu/cpu7/online ] && c7="$(cat /sys/devices/system/cpu/cpu7/online)"
+        if [ "$c7" = "0" ]; then echo "low"; else echo "perf"; fi
+    fi
+}
+
+show_status() {
+    local mode
+    mode="$(current_mode)"
+    echo "================ thor-power status ================"
+    echo "Profile       : ${mode^^}"
+
+    # Battery health & live power
+    if [ -d "$BAT_DIR" ]; then
+        local cap soh cyc health status temp bv bi uv ui uonline
+        cap="$(cat "$BAT_DIR/capacity" 2>/dev/null || echo "?")"
+        soh="$(cat "$BAT_DIR/state_of_health" 2>/dev/null || echo "?")"
+        cyc="$(cat "$BAT_DIR/cycle_count" 2>/dev/null || echo "?")"
+        health="$(cat "$BAT_DIR/health" 2>/dev/null || echo "?")"
+        status="$(cat "$BAT_DIR/status" 2>/dev/null || echo "?")"
+        temp="$(cat "$BAT_DIR/temp" 2>/dev/null || echo "0")"
+        bv="$(cat "$BAT_DIR/voltage_now" 2>/dev/null || echo "0")"
+        bi="$(cat "$BAT_DIR/current_now" 2>/dev/null || echo "0")"
+        uonline="$(cat "$USB_DIR/online" 2>/dev/null || echo "0")"
+        uv="$(cat "$USB_DIR/voltage_now" 2>/dev/null || echo "0")"
+        ui="$(cat "$USB_DIR/current_now" 2>/dev/null || echo "0")"
+
+        python3 - "$cap" "$soh" "$cyc" "$health" "$status" "$temp" "$bv" "$bi" "$uonline" "$uv" "$ui" <<'PY'
+import sys
+cap, soh, cyc, health, status = sys.argv[1:6]
+temp = int(sys.argv[6]) / 10.0
+bv, bi = int(sys.argv[7]) / 1e6, int(sys.argv[8]) / 1e6
+uonline = sys.argv[9] == "1"
+uv, ui = int(sys.argv[10]) / 1e6, int(sys.argv[11]) / 1e6
+bat_w = bv * bi  # negative = discharging, positive = charging
+print(f"Battery       : {cap}% ({status}) | Health: {health}, SOH: {soh}%, Cycles: {cyc}, Temp: {temp:.1f}C")
+if uonline:
+    usb_w = uv * ui
+    est_sys = max(0.0, usb_w * 0.88 - bat_w)
+    print(f"Power (USB)   : Bat {bv:.3f}V {bi*1000:+.0f}mA ({bat_w:+.2f}W) | USB {uv:.2f}V {ui*1000:.0f}mA ({usb_w:.2f}W) | Est. Sys ~{est_sys:.2f}W")
+else:
+    draw = -bat_w
+    est_pct_hr = (draw / 16.0) * 100.0 if draw > 0 else 0.0
+    print(f"Power (Bat)   : {bv:.3f}V {bi*1000:+.0f}mA | Draw: {draw:.2f}W (~{est_pct_hr:.1f}%/hr)")
+PY
+    fi
+
+    # CPU & Thermal
+    local online_cpus cpu0_t=""
+    online_cpus="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo "?")"
+    [ -f /sys/class/thermal/thermal_zone0/temp ] && cpu0_t="$(( $(cat /sys/class/thermal/thermal_zone0/temp) / 1000 ))C"
+    echo "CPUs Online   : $online_cpus (SoC temp: ${cpu0_t:-?})"
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [ -d "$p" ] || continue
+        local pn aff gov cur maxf
+        pn="$(basename "$p")"
+        aff="$(cat "$p/affected_cpus" 2>/dev/null || true)"
+        if [ -z "$aff" ] || [ ! -r "$p/scaling_governor" ]; then
+            printf "  %-11s : offline\n" "$pn"
+            continue
+        fi
+        gov="$(cat "$p/scaling_governor" 2>/dev/null || echo "?")"
+        cur="$(( $(cat "$p/scaling_cur_freq" 2>/dev/null || echo 0) / 1000 ))"
+        maxf="$(( $(cat "$p/scaling_max_freq" 2>/dev/null || echo 0) / 1000 ))"
+        printf "  %-11s : gov=%-11s cur=%4d MHz  max=%4d MHz  (cpus: %s)\n" "$pn" "$gov" "$cur" "$maxf" "$aff"
+    done
+
+    # GPU
+    if [ -d "$GPU_DIR" ]; then
+        printf "GPU (Adreno)  : cur=%d MHz  range=%d-%d MHz (%s)\n" \
+            "$(( $(cat "$GPU_DIR/cur_freq") / 1000000 ))" \
+            "$(( $(cat "$GPU_DIR/min_freq") / 1000000 ))" \
+            "$(( $(cat "$GPU_DIR/max_freq") / 1000000 ))" \
+            "$(cat "$GPU_DIR/governor")"
+    fi
+
+    # DDR / PCIe / UFS / Wi-Fi
+    local ddr_sync="?" aspm="?" ufs_h8="?" wifi_ps="?" wifi
+    [ -f /sys/bus/platform/devices/interconnect-1/state_synced ] && ddr_sync="$(cat /sys/bus/platform/devices/interconnect-1/state_synced)"
+    [ -f /sys/module/pcie_aspm/parameters/policy ] && aspm="$(grep -o '\[[^]]*\]' /sys/module/pcie_aspm/parameters/policy | tr -d '[]')"
+    [ -f "$UFS_DEV/auto_hibern8" ] && ufs_h8="$(( $(cat "$UFS_DEV/auto_hibern8") / 1000 ))ms"
+    wifi="$(get_wifi_iface)"
+    [ -n "$wifi" ] && wifi_ps="$(iw dev "$wifi" get power_save 2>/dev/null | awk '{print $3}')"
+    echo "DDR/Bus Sync  : state_synced=$ddr_sync | PCIe ASPM: $aspm | UFS Hibern8: $ufs_h8 | WiFi PS: ${wifi_ps:-N/A}"
+
+    # GPS / GeoClue status
+    local gps_state="off"
+    if command -v mmcli >/dev/null 2>&1; then
+        local loc_en
+        loc_en="$(mmcli -m any --location-status 2>/dev/null | awk -F: '/enabled:/{print $2}' || true)"
+        if echo "$loc_en" | grep -q "gps-"; then
+            gps_state="ACTIVE ($(echo "$loc_en" | xargs))"
+        fi
+    fi
+    local geo_st
+    geo_st="$(systemctl is-active geoclue.service 2>/dev/null || true)"
+    [ -z "$geo_st" ] && geo_st="inactive"
+    echo "GPS / GeoClue : GNSS=$gps_state | geoclue=$geo_st"
+    if pgrep -x gmap >/dev/null 2>&1; then
+        echo "  [!] Note: 'gmap' (高德导航) is running in background and may keep GPS/GeoClue active."
+    fi
+
+    # Heavy services
+    printf "Dev/AI Daemons:"
+    for svc in "${HEAVY_SERVICES[@]}"; do
+        local st
+        st="$(systemctl is-active "$svc" 2>/dev/null || true)"
+        [ -z "$st" ] && st="inactive"
+        printf " %s=%s" "${svc%.service}" "$st"
+    done
+    echo ""
+    echo "==================================================="
+}
+
+cmd_watch() {
+    local interval="${1:-2}"
+    echo "Monitoring power every ${interval}s (Ctrl+C to stop)..."
+    while true; do
+        python3 - "$BAT_DIR" "$USB_DIR" <<'PY'
+import sys, time
+bat_dir, usb_dir = sys.argv[1], sys.argv[2]
+def r(p, d="0"):
+    try: return open(p).read().strip()
+    except: return d
+cap = r(f"{bat_dir}/capacity", "?")
+bv = int(r(f"{bat_dir}/voltage_now")) / 1e6
+bi = int(r(f"{bat_dir}/current_now")) / 1e6
+bt = int(r(f"{bat_dir}/temp")) / 10.0
+uon = r(f"{usb_dir}/online") == "1"
+uv = int(r(f"{usb_dir}/voltage_now")) / 1e6
+ui = int(r(f"{usb_dir}/current_now")) / 1e6
+ct = int(r("/sys/class/thermal/thermal_zone0/temp")) / 1000.0
+f0 = int(r("/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq")) // 1000
+online = r("/sys/devices/system/cpu/online", "?")
+bat_w = bv * bi
+ts = time.strftime("%H:%M:%S")
+if uon:
+    sys_w = max(0.0, uv * ui * 0.88 - bat_w)
+    print(f"[{ts}] {cap}% | Bat {bv:.3f}V {bi*1000:+6.0f}mA | EstSys {sys_w:4.2f}W | SoC {ct:4.1f}C Bat {bt:4.1f}C | CPU({online}) p0={f0}MHz")
+else:
+    draw = -bat_w
+    print(f"[{ts}] {cap}% | Bat {bv:.3f}V {bi*1000:+6.0f}mA | Draw   {draw:4.2f}W | SoC {ct:4.1f}C Bat {bt:4.1f}C | CPU({online}) p0={f0}MHz")
+PY
+        sleep "$interval"
+    done
+}
+
+cmd_gps() {
+    local act="${1:-status}"
+    case "$act" in
+        off)
+            need_root gps off
+            mmcli -m any --location-disable-gps-nmea >/dev/null 2>&1 || true
+            mmcli -m any --location-disable-gps-raw >/dev/null 2>&1 || true
+            systemctl stop geoclue.service 2>/dev/null || true
+            echo "[thor-power] GPS/GNSS disabled and geoclue stopped."
+            ;;
+        on)
+            need_root gps on
+            mmcli -m any --location-enable-gps-nmea >/dev/null 2>&1 || true
+            mmcli -m any --location-enable-gps-raw >/dev/null 2>&1 || true
+            echo "[thor-power] GPS/GNSS enabled."
+            ;;
+        status)
+            mmcli -m any --location-status 2>/dev/null || echo "No modem found"
+            ;;
+        *)
+            echo "Usage: thor-power gps [on|off|status]" >&2; exit 1
+            ;;
+    esac
+}
+
+cmd_bt() {
+    local act="${1:-status}"
+    case "$act" in
+        off)
+            need_root bt off
+            rfkill block bluetooth
+            echo "[thor-power] Bluetooth turned OFF."
+            ;;
+        on)
+            need_root bt on
+            rfkill unblock bluetooth
+            echo "[thor-power] Bluetooth turned ON."
+            ;;
+        status)
+            rfkill list bluetooth
+            ;;
+        *)
+            echo "Usage: thor-power bt [on|off|status]" >&2; exit 1
+            ;;
+    esac
+}
+
+CMD="${1:-status}"
+case "$CMD" in
+    status|st)
+        show_status
+        ;;
+    low|eco|off|save|powersave)
+        need_root low
+        apply_low
+        ;;
+    perf|high|on|dev|performance|boost)
+        need_root perf
+        apply_perf perf
+        ;;
+    turbo|max)
+        need_root turbo
+        apply_perf turbo
+        ;;
+    toggle)
+        need_root toggle
+        if [ "$(current_mode)" = "low" ]; then
+            apply_perf perf
+        else
+            apply_low
+        fi
+        ;;
+    watch)
+        cmd_watch "${2:-2}"
+        ;;
+    gps)
+        cmd_gps "${2:-status}"
+        ;;
+    bt|bluetooth)
+        cmd_bt "${2:-status}"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        echo "Unknown command: $CMD" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

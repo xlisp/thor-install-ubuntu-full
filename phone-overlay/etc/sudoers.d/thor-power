@@ -1,0 +1,2 @@
+# Allow ubuntu user to switch power profiles via thor-power without a password
+ubuntu ALL=(root) NOPASSWD: /usr/local/bin/thor-power

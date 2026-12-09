@@ -1,0 +1,12 @@
+[Unit]
+Description=Thor Power Profile Manager (default low-power mode at boot)
+After=thor-hw-bringup.service NetworkManager.service ModemManager.service
+Wants=thor-hw-bringup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/thor-power low
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

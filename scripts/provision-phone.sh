@@ -56,7 +56,9 @@ chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup /usr/l
 chmod 755 /usr/local/libexec/thor-voice-pcm /usr/local/libexec/thor-voice-call
 chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-5g-ui \
           /usr/local/bin/thor-toggle-kb /usr/local/bin/thor-callaudio /usr/local/bin/thor-phone-ui \
-          /usr/local/bin/thor-sms-ui /usr/local/bin/thor-telephony-notify /usr/local/bin/thor-gen-sounds
+          /usr/local/bin/thor-sms-ui /usr/local/bin/thor-telephony-notify /usr/local/bin/thor-gen-sounds \
+          /usr/local/bin/thor-power
+chmod 440 /etc/sudoers.d/thor-power
 chmod 755 /home/ubuntu/Desktop/*.desktop /home/ubuntu/.local/share/applications/*.desktop
 mkdir -p /media/ubuntu /usr/share/sounds/thor
 /usr/local/bin/thor-gen-sounds || true
@@ -123,9 +125,9 @@ systemctl enable rmtfs.service
 systemctl enable ModemManager.service
 systemctl enable thor-speaker-protection.service
 systemctl enable thor-voice-call.service
-systemctl enable thor-adbd.service
+systemctl disable thor-adbd.service ollama.service rustdesk.service nginx.service 2>/dev/null || true
 systemctl enable NetworkManager
-systemctl enable thor-bt-addr.service bluetooth.service upower.service 2>/dev/null || true
+systemctl enable thor-bt-addr.service bluetooth.service upower.service thor-power.service 2>/dev/null || true
 systemctl enable phosh.service
 systemctl disable lightdm.service 2>/dev/null || true
 systemctl disable 81voltd.service 2>/dev/null || true
@@ -141,7 +143,7 @@ systemctl restart rmtfs.service 2>/dev/null || true
 systemctl restart ModemManager.service 2>/dev/null || true
 systemctl restart thor-speaker-protection.service 2>/dev/null || true
 systemctl restart thor-voice-call.service 2>/dev/null || true
-systemctl restart thor-adbd.service || true
+systemctl restart thor-power.service 2>/dev/null || true
 systemctl restart phosh.service
 
 echo "=== Provisioning complete! ==="

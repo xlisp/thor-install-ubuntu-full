@@ -14,7 +14,8 @@ JOBS="${JOBS:-$(( $(sysctl -n hw.ncpu) + 1 ))}"
 export PATH="$MACBASE/downloads/hostbin:$NDKBIN:/usr/local/opt/make/libexec/gnubin:/usr/local/bin:$PATH"
 export LC_ALL=C
 
-CMDLINE_COMMON="console=tty0 earlycon clk_ignore_unused pd_ignore_unused regulator_ignore_unused consoleblank=0 log_buf_len=4M root=PARTLABEL=userdata rw rootwait thor.autoreturn=60 fw_devlink.sync_state=strict"
+CMDLINE_SIMPLEDRM="console=tty0 earlycon clk_ignore_unused pd_ignore_unused regulator_ignore_unused consoleblank=0 log_buf_len=4M root=PARTLABEL=userdata rw rootwait thor.autoreturn=60 fw_devlink.sync_state=strict"
+CMDLINE_DRM="console=tty0 earlycon log_buf_len=4M root=PARTLABEL=userdata rw rootwait thor.autoreturn=60 fw_devlink.sync_state=timeout"
 
 echo "=== 1. Sync thor DTS, drivers, and patches into $SRC ==="
 cp "$REPO/output/sm8475-xiaomi-thor.dts" "$SRC/arch/arm64/boot/dts/qcom/sm8475-xiaomi-thor.dts"
@@ -64,7 +65,8 @@ for sym in CONFIG_MFD_QCOM_PM8008=y CONFIG_REGULATOR_QCOM_PM8008=y CONFIG_I2C_QC
            CONFIG_VIDEO_QCOM_CAMSS=y CONFIG_VIDEO_IMX989=y CONFIG_VIDEO_AK7375=y \
            CONFIG_EEPROM_AT24=y CONFIG_UDMABUF=y CONFIG_DMABUF_HEAPS_SYSTEM=y \
            CONFIG_DRM_MSM=y CONFIG_QCOM_IPA=y CONFIG_SND_SOC_SC8280XP=y \
-           CONFIG_INPUT_FF_MEMLESS=y CONFIG_INPUT_AW8697=y; do
+           CONFIG_INPUT_FF_MEMLESS=y CONFIG_INPUT_AW8697=y \
+           CONFIG_RTC_DRV_PM8XXX=y CONFIG_QCOM_STATS=y CONFIG_CRYPTO_DEV_QCE=y; do
     if ! grep -qxF "$sym" "$BUILD/.config"; then
         echo "ERROR: $sym was LOST after olddefconfig!"
         grep "${sym%%=*}" "$BUILD/.config" || true
@@ -108,6 +110,7 @@ python3 "$MKBOOTIMG" \
 pack_vendor_boot() {
     local dtb="$1"
     local out="$2"
+    local cmdline="$3"
     python3 "$MKBOOTIMG" \
         --header_version 4 \
         --pagesize 4096 \
@@ -118,12 +121,12 @@ pack_vendor_boot() {
         --dtb_offset 0x01f00000 \
         --dtb "$dtb" \
         --vendor_ramdisk "$REPO/output/initramfs-rndis.cpio.gz" \
-        --vendor_cmdline "$CMDLINE_COMMON" \
+        --vendor_cmdline "$cmdline" \
         --vendor_boot "$out"
 }
 
-pack_vendor_boot "$SIMPLEDRM_DTB" "$REPO/output/vendor_boot-full-simpledrm.img"
-pack_vendor_boot "$DRM_DTB"       "$REPO/output/vendor_boot-full-drm.img"
+pack_vendor_boot "$SIMPLEDRM_DTB" "$REPO/output/vendor_boot-full-simpledrm.img" "$CMDLINE_SIMPLEDRM"
+pack_vendor_boot "$DRM_DTB"       "$REPO/output/vendor_boot-full-drm.img"       "$CMDLINE_DRM"
 
 echo "=== Build complete ==="
 shasum -a 256 "$REPO/output/boot-full.img" \

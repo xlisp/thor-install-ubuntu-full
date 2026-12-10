@@ -1,0 +1,6 @@
+[Unit]
+Description=Re-suspend thor after unattended wakeup (ADSP 480s / Modem QMI)
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/thor-resuspend

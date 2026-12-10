@@ -1,0 +1,13 @@
+#!/bin/sh
+# Systemd sleep hook for thor-resuspend (do not block inside systemd-sleep).
+[ "$2" = suspend ] || exit 0
+case "$1" in
+pre)
+    /usr/local/libexec/thor-resuspend --pre
+    ;;
+post)
+    /usr/local/libexec/thor-resuspend --post
+    systemctl --no-block restart thor-resuspend.service
+    ;;
+esac
+exit 0

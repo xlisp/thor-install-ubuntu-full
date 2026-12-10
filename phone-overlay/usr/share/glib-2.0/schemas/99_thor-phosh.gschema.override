@@ -2,7 +2,7 @@
 show-battery-percentage=true
 
 [org.gnome.desktop.session:Phosh]
-idle-delay=uint32 120
+idle-delay=uint32 60
 
 [org.gnome.desktop.screensaver:Phosh]
 lock-enabled=true
@@ -10,14 +10,15 @@ idle-activation-enabled=true
 
 [org.gnome.settings-daemon.plugins.power:Phosh]
 ambient-enabled=false
-idle-dim=false
-power-button-action='nothing'
+idle-dim=true
+power-button-action='suspend'
 sleep-inactive-ac-type='nothing'
-sleep-inactive-battery-type='nothing'
+sleep-inactive-battery-type='suspend'
+sleep-inactive-battery-timeout=120
 
 [sm.puri.phosh:Phosh]
 app-filter-mode=@as []
-enable-suspend=false
+enable-suspend=true
 favorites=['thor-phone.desktop', 'thor-sms.desktop', 'thor-camera.desktop', 'org.gnome.Console.desktop']
 force-adaptive=['thor-camera.desktop', 'thor-phone.desktop', 'thor-sms.desktop', 'thor-wifi.desktop', 'thor-5g.desktop', 'thor-chrome.desktop', 'thor-gmap.desktop']
 

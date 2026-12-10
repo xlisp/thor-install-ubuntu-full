@@ -1,0 +1,6 @@
+[Unit]
+Description=Thor Power Sleep Inhibitor (keeps phone awake in perf/turbo mode)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/systemd-inhibit --what=sleep --mode=block --who=thor-power --why="High-performance mode (LLM/dev)" /bin/sleep infinity

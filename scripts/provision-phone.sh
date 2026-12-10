@@ -53,7 +53,8 @@ cp -a "$OVERLAY/." /
 
 chmod 755 /usr/local/sbin/thor-usb-gadget /usr/local/sbin/thor-hw-bringup /usr/local/sbin/thor-usb-mount \
           /usr/local/sbin/thor-imsd /usr/local/sbin/thor-speaker-protection /usr/local/sbin/thor-bt-addr
-chmod 755 /usr/local/libexec/thor-voice-pcm /usr/local/libexec/thor-voice-call
+chmod 755 /usr/local/libexec/thor-voice-pcm /usr/local/libexec/thor-voice-call /usr/local/libexec/thor-resuspend \
+          /usr/lib/systemd/system-sleep/thor-resuspend
 chmod 755 /usr/local/bin/thor-wifi-ui /usr/local/bin/thor-5g-ui \
           /usr/local/bin/thor-toggle-kb /usr/local/bin/thor-callaudio /usr/local/bin/thor-phone-ui \
           /usr/local/bin/thor-sms-ui /usr/local/bin/thor-telephony-notify /usr/local/bin/thor-gen-sounds \

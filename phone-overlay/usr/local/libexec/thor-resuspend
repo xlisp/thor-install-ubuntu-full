@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# thor-resuspend: Put Xiaomi 12S Ultra (thor) back to deep sleep after an
+# unattended wakeup (e.g. Xiaomi ADSP 0x50 480s broadcast or Modem QMI ping).
+#
+# Inspired by royka1/diting-ubuntu diting-resuspend, adapted for thor + thor-power.
+
+set -u
+
+DELAY="${RESUSPEND_DELAY:-15}"
+KEYS=/run/thor-resuspend.keys
+DARK=/run/thor-resuspend.dark
+
+key_irqs() {
+    awk '/pmic_pwrkey|pmic_resin/ {
+        for (i = 2; i <= NF && $i ~ /^[0-9]+$/; i++) s += $i
+    } END { print s + 0 }' /proc/interrupts
+}
+
+key_pressed() {
+    [ -r "$KEYS" ] && [ "$(key_irqs)" != "$(cat "$KEYS")" ]
+}
+
+on_ac_power() {
+    local u w
+    u="$(cat /sys/class/power_supply/qcom-battmgr-usb/online 2>/dev/null || echo 0)"
+    w="$(cat /sys/class/power_supply/qcom-battmgr-wls/online 2>/dev/null || echo 0)"
+    [ "$u" = "1" ] || [ "$w" = "1" ]
+}
+
+case "${1:-}" in
+--pre)
+    rm -f "$DARK"
+    key_irqs > "$KEYS"
+    exit 0 ;;
+--post)
+    if key_pressed; then rm -f "$DARK"; else : > "$DARK"; fi
+    exit 0 ;;
+esac
+
+# Stay awake immediately if plugged into USB / charger (SSH / dev / charging)
+if on_ac_power; then
+    echo "[thor-resuspend] AC/USB power online: staying awake"
+    exit 0
+fi
+
+# Wait up to DELAY seconds for input while DSI display is On; 0 = user input seen
+input_seen() {
+    python3 -I -c '
+import glob, os, select, sys, time
+
+def display_on():
+    for p in glob.glob("/sys/class/drm/card*-DSI-*/dpms"):
+        try:
+            if open(p).read().strip() == "On":
+                return True
+        except OSError:
+            pass
+    return False
+
+fds = []
+for p in sys.argv[2:]:
+    try:
+        fds.append(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+end = time.monotonic() + float(sys.argv[1])
+while (left := end - time.monotonic()) > 0:
+    r, _, _ = select.select(fds, [], [], left)
+    for fd in r:
+        try:
+            while os.read(fd, 4096):
+                pass
+        except OSError:
+            pass
+    if r and display_on():
+        sys.exit(0)
+sys.exit(1)
+' "$1" /dev/input/event*
+}
+
+logind_inhibited() {
+    busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
+        org.freedesktop.login1.Manager BlockInhibited 2>/dev/null |
+        grep -qE '[":]sleep[":]'
+}
+
+session_inhibited() {
+    local bus uid user
+    for bus in /run/user/*/bus; do
+        [ -S "$bus" ] || continue
+        uid="${bus#/run/user/}"; uid="${uid%/bus}"
+        user="$(id -nu "$uid" 2>/dev/null)" || continue
+        busctl --user -M "$user@" call org.gnome.SessionManager \
+            /org/gnome/SessionManager org.gnome.SessionManager \
+            IsInhibited u 4 2>/dev/null | grep -qx 'b true' && return 0
+    done
+    return 1
+}
+
+call_active() {
+    command -v mmcli >/dev/null || return 1
+    mmcli -m any --voice-list-calls 2>/dev/null | grep -q '/Call/'
+}
+
+if key_pressed; then
+    echo "[thor-resuspend] key pressed during suspend: staying awake"
+    exit 0
+fi
+if input_seen "$DELAY"; then
+    echo "[thor-resuspend] input after resume: staying awake"
+    exit 0
+fi
+if key_pressed; then
+    echo "[thor-resuspend] key pressed during grace window: staying awake"
+    exit 0
+fi
+for check in on_ac_power logind_inhibited session_inhibited call_active; do
+    if "$check"; then
+        echo "[thor-resuspend] $check: staying awake"
+        exit 0
+    fi
+done
+
+echo "[thor-resuspend] unattended wakeup (${DELAY}s elapsed, on battery, no inhibitor): re-suspending"
+exec systemctl suspend

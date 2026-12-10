@@ -31,6 +31,8 @@ Commands:
   perf | high | on | dev Switch to high-performance mode (LLM / Ollama / compiling / dev)
   turbo | max            Switch to max locked-frequency mode (benchmark / peak burst)
   toggle                 Toggle between low and perf modes
+  sleep                  Suspend the phone to deep sleep immediately
+  sleep-test [sec]       Run an automated RTC wake suspend test (default: 20s)
   watch [sec]            Live power/battery/temp monitor (default: 2s)
   gps [on|off|status]    Control ModemManager GNSS/GPS gathering
   bt  [on|off|status]    Control Bluetooth radio
@@ -75,6 +77,9 @@ get_wifi_iface() {
 
 apply_low() {
     sync_interconnects
+
+    # 0. Release perf sleep inhibitor so battery auto-suspend + thor-resuspend can run
+    systemctl stop thor-power-inhibit.service 2>/dev/null || true
 
     # 1. Stop heavy AI/dev background services (keep SSH, 5G/Wi-Fi, Phone/SMS, Phosh intact)
     for svc in "${HEAVY_SERVICES[@]}"; do
@@ -142,7 +147,7 @@ apply_low() {
 
     mkdir -p "$STATE_DIR"
     echo "low" > "$STATE_FILE"
-    echo "[thor-power] Switched to LOW-POWER mode (5 cores <=1.32GHz, GPU <=364MHz, DDR synced, heavy services stopped)."
+    echo "[thor-power] Switched to LOW-POWER mode (5 cores <=1.32GHz, GPU <=364MHz, auto-suspend enabled, heavy services stopped)."
 }
 
 apply_perf() {
@@ -194,9 +199,12 @@ apply_perf() {
     # 6. Default VM writeback
     sysctl -w vm.dirty_writeback_centisecs=500 >/dev/null 2>&1 || true
 
-    # 7. Start AI / dev services (ollama, rustdesk, nginx, thor-adbd)
+    # 7. Start AI / dev services (skip masked units) + sleep inhibitor
+    systemctl start thor-power-inhibit.service 2>/dev/null || true
     for svc in "${HEAVY_SERVICES[@]}"; do
-        if systemctl list-unit-files "$svc" --no-legend 2>/dev/null | grep -q "$svc"; then
+        local ustate
+        ustate="$(systemctl is-enabled "$svc" 2>/dev/null || true)"
+        if [ -n "$ustate" ] && [ "$ustate" != "masked" ] && [ "$ustate" != "masked-runtime" ]; then
             systemctl start "$svc" 2>/dev/null || true
         fi
     done
@@ -204,9 +212,9 @@ apply_perf() {
     mkdir -p "$STATE_DIR"
     echo "$mode" > "$STATE_FILE"
     if [ "$mode" = "turbo" ]; then
-        echo "[thor-power] Switched to TURBO mode (all 8 cores LOCKED at max 2.02/2.75/3.19GHz, GPU 580-900MHz, dev/LLM services started)."
+        echo "[thor-power] Switched to TURBO mode (all 8 cores LOCKED at max 2.02/2.75/3.19GHz, GPU 580-900MHz, sleep inhibited, dev/LLM services started)."
     else
-        echo "[thor-power] Switched to PERF mode (all 8 cores unlocked up to 3.19GHz, GPU 900MHz, ollama/rustdesk/nginx/adbd started)."
+        echo "[thor-power] Switched to PERF mode (all 8 cores unlocked up to 3.19GHz, GPU 900MHz, sleep inhibited, ollama/rustdesk/nginx/adbd started)."
     fi
 }
 
@@ -316,12 +324,28 @@ PY
         echo "  [!] Note: 'gmap' (高德导航) is running in background and may keep GPS/GeoClue active."
     fi
 
+    # Suspend / deep-sleep status
+    local inh_st="off (auto-suspend allowed)"
+    if systemctl is-active --quiet thor-power-inhibit.service 2>/dev/null; then
+        inh_st="BLOCKED (perf/turbo mode)"
+    fi
+    local susp_cnt="0" mem_mode="?" rtc_ok="no"
+    [ -r /sys/power/suspend_stats/success ] && susp_cnt="$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)"
+    [ -r /sys/power/mem_sleep ] && mem_mode="$(grep -o '\[[^]]*\]' /sys/power/mem_sleep 2>/dev/null | tr -d '[]')"
+    [ -e /dev/rtc0 ] && rtc_ok="yes"
+    echo "Deep Sleep    : mode=$mem_mode | count=$susp_cnt | rtc0=$rtc_ok | inhibit=$inh_st"
+
     # Heavy services
     printf "Dev/AI Daemons:"
     for svc in "${HEAVY_SERVICES[@]}"; do
-        local st
-        st="$(systemctl is-active "$svc" 2>/dev/null || true)"
-        [ -z "$st" ] && st="inactive"
+        local st en
+        en="$(systemctl is-enabled "$svc" 2>/dev/null || true)"
+        if [ "$en" = "masked" ] || [ "$en" = "masked-runtime" ]; then
+            st="masked"
+        else
+            st="$(systemctl is-active "$svc" 2>/dev/null || true)"
+            [ -z "$st" ] && st="inactive"
+        fi
         printf " %s=%s" "${svc%.service}" "$st"
     done
     echo ""
@@ -408,6 +432,44 @@ cmd_bt() {
     esac
 }
 
+cmd_sleep() {
+    need_root sleep
+    echo "[thor-power] Entering system suspend..."
+    exec systemctl suspend
+}
+
+cmd_sleep_test() {
+    local secs="${1:-20}"
+    need_root sleep-test "$secs"
+    if [ ! -e /dev/rtc0 ]; then
+        echo "ERROR: /dev/rtc0 not found (needs kernel with CONFIG_RTC_DRV_PM8XXX=y)." >&2
+        exit 1
+    fi
+    local cap0 bv0 cc0 s0 t0
+    cap0="$(cat "$BAT_DIR/capacity" 2>/dev/null || echo "?")"
+    bv0="$(cat "$BAT_DIR/voltage_now" 2>/dev/null || echo 0)"
+    cc0="$(cat "$BAT_DIR/charge_counter" 2>/dev/null || echo 0)"
+    s0="$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)"
+    t0="$(date +%s)"
+    echo "[thor-power] RTC suspend test (${secs}s): before cap=${cap0}% V=$((bv0/1000))mV q=${cc0} suspends=${s0}"
+    rtcwake -m mem -s "$secs"
+    local t1 cap1 bv1 cc1 s1
+    t1="$(date +%s)"
+    cap1="$(cat "$BAT_DIR/capacity" 2>/dev/null || echo "?")"
+    bv1="$(cat "$BAT_DIR/voltage_now" 2>/dev/null || echo 0)"
+    cc1="$(cat "$BAT_DIR/charge_counter" 2>/dev/null || echo 0)"
+    s1="$(cat /sys/power/suspend_stats/success 2>/dev/null || echo 0)"
+    echo "[thor-power] Woke up after $((t1 - t0))s: after cap=${cap1}% V=$((bv1/1000))mV q=${cc1} suspends=${s1} (+$((s1 - s0)))"
+    if [ -r /sys/kernel/debug/qcom_stats/soc_sleep_stats ]; then
+        echo "--- soc_sleep_stats ---"
+        cat /sys/kernel/debug/qcom_stats/soc_sleep_stats
+    fi
+    if [ -r /sys/kernel/debug/qcom_stats/subsystem_sleep_stats ]; then
+        echo "--- subsystem_sleep_stats ---"
+        cat /sys/kernel/debug/qcom_stats/subsystem_sleep_stats
+    fi
+}
+
 CMD="${1:-status}"
 case "$CMD" in
     status|st)
@@ -432,6 +494,12 @@ case "$CMD" in
         else
             apply_low
         fi
+        ;;
+    sleep|suspend)
+        cmd_sleep
+        ;;
+    sleep-test)
+        cmd_sleep_test "${2:-20}"
         ;;
     watch)
         cmd_watch "${2:-2}"

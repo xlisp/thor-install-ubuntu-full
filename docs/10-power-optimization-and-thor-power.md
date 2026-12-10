@@ -141,13 +141,43 @@ Dev/AI Daemons: ollama=inactive rustdesk=inactive nginx=inactive thor-adbd=inact
 
 ---
 
-## 4. 后续内核与深度休眠（`s2idle`）优化路线
+## 4. 内核级真休眠（`deep` + RTC + `thor-resuspend`）实现与验证
 
-当前优化在不重刷内核的前提下，已消除 DDR `INT_MAX` 锁频与后台轮询风暴，大幅降低息屏唤醒态待机耗电；若后续需要进一步向原厂 Android 的 **~0.5%–1.5%/h 超长待机**迈进，可在下次重编内核时推进以下两步：
+仅靠用户态 `low` 模式（保持整机唤醒）实测息屏待机仍约 ~10%/h（~1.6–1.9 W，过夜 7 小时电量耗尽）。为达到接近安卓的超长待机，已进一步完成全栈内核 + 用户态真休眠打通：
 
-1. **拆分 DRM 专用 `vendor_boot` 启动参数与内建电源统计模块**（[../scripts/build-kernel-macos.sh](../scripts/build-kernel-macos.sh)）：
-   - 仅为 `vendor_boot-full-simpledrm.img` 保留 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused fw_devlink.sync_state=strict`；
-   - 在 `vendor_boot-full-drm.img` 中改为 `fw_devlink.sync_state=timeout` 并移除 `*_ignore_unused`，释放息屏后未使用的 `disp_cc_pll0` / `mmcx` 电源域；
-   - 在 [../output/thor-full.config](../output/thor-full.config) 中将 `CONFIG_QCOM_STATS=y`、`CONFIG_RTC_DRV_PM8XXX=y`、`CONFIG_CRYPTO_DEV_QCE=y` 改为内建，便于观测 AOSS/CXSD/DDR 睡眠统计与 RTC 定时唤醒。
-2. **实机验证息屏 `s2idle` 自动休眠与来电/电源键唤醒**：
-   - 确认 OLED 面板、触摸、Wi-Fi 与 5G 基带（`ModemManager --test-quick-suspend-resume`）在 `s2idle` 唤醒后稳定恢复后，再于 [99_thor-phosh.gschema.override](../phone-overlay/usr/share/glib-2.0/schemas/99_thor-phosh.gschema.override) 中开启 `enable-suspend=true` 与 `sleep-inactive-battery-type='suspend'`。
+### 4.1 内核与纯净 DRM `vendor_boot` 升级
+
+- **内建电源管理驱动**（[../output/thor-full.config](../output/thor-full.config)）：
+  - `CONFIG_RTC_DRV_PM8XXX=y`：启用 `/dev/rtc0`（PMK8350 硬件 RTC 与 `rtcwake` 定时唤醒）；
+  - `CONFIG_QCOM_STATS=y`：启用 `/sys/kernel/debug/qcom_stats/`（实时观测 APSS / Modem / ADSP / CDSP / DDR 硬件睡眠与频点驻留统计）；
+  - `CONFIG_CRYPTO_DEV_QCE=y`：原生绑定 `1dfa000.crypto`，开机即自然完成 `interconnect-1` 与 `1700000.interconnect` 的 `sync_state()`；
+  - `CONFIG_CPU_FREQ_GOV_POWERSAVE=y`。
+- **拆分 DRM 与 SimpleDRM 启动参数**（[../scripts/build-kernel-macos.sh](../scripts/build-kernel-macos.sh)）：
+  - `vendor_boot-full-simpledrm.img` 保持原有 `*_ignore_unused` 与 `fw_devlink.sync_state=strict` 作为安全救援镜像；
+  - `vendor_boot-full-drm.img` 移除 `clk_ignore_unused`、`pd_ignore_unused`、`regulator_ignore_unused`、`consoleblank=0`，并切换为 `fw_devlink.sync_state=timeout`。实机启动后全部互联/时钟/电源域零未同步，30+ 路闲置 PMIC LDO 及 `gfx`/`ebi`/`cx_ao`/`lmx`/`lcx` 均自动断电，DDR 自动回落至 `547 MHz`。
+
+### 4.2 息屏自动深睡与防半夜误唤醒（`thor-resuspend`）
+
+- **Phosh 电池自动休眠**（[../phone-overlay/usr/share/glib-2.0/schemas/99_thor-phosh.gschema.override](../phone-overlay/usr/share/glib-2.0/schemas/99_thor-phosh.gschema.override)）：
+  - `enable-suspend=true`、`idle-delay=60`（60 秒息屏）、`idle-dim=true`；
+  - `sleep-inactive-battery-type='suspend'`、`sleep-inactive-battery-timeout=120`（电池供电闲置 2 分钟进入硬件 `deep` 深睡）；
+  - `sleep-inactive-ac-type='nothing'`（插 USB/充电器开发或充电时不自动休眠）。
+- **防短按电源键误关机**（[../phone-overlay/etc/systemd/logind.conf.d/10-thor-powerkey.conf](../phone-overlay/etc/systemd/logind.conf.d/10-thor-powerkey.conf)）：设置 `HandlePowerKey=ignore`，由 Phosh 统一处理锁屏/唤醒。
+- **防 Xiaomi ADSP 8 分钟误唤醒**（移植自 `diting-ubuntu`）：
+  - 小米 SM8475 的 ADSP 充电固件每 480 秒会广播一次 `0x50` 厂商消息把 APSS 从深睡唤醒；基带 QMI 网络状态变更也可能偶发唤醒系统。
+  - 部署 [../phone-overlay/usr/lib/systemd/system-sleep/thor-resuspend](../phone-overlay/usr/lib/systemd/system-sleep/thor-resuspend)、[../phone-overlay/usr/local/libexec/thor-resuspend](../phone-overlay/usr/local/libexec/thor-resuspend) 与 [../phone-overlay/etc/systemd/system/thor-resuspend.service](../phone-overlay/etc/systemd/system/thor-resuspend.service)：每次从休眠醒来后检查是否有电源/音量键中断、亮屏触摸输入、正在通话、插着 USB/充电器或存在休眠锁；若均为否，15 秒后自动执行 `systemctl suspend` 回到深睡。
+- **与 `thor-power` 无缝联动**（[../phone-overlay/etc/systemd/system/thor-power-inhibit.service](../phone-overlay/etc/systemd/system/thor-power-inhibit.service)）：
+  - `thor-power low`（开机默认）：释放休眠锁，允许息屏自动深睡与 `thor-resuspend`；
+  - `thor-power perf` / `turbo`：自动拉起 `systemd-inhibit --what=sleep --mode=block` 休眠锁，保证跑大模型/SSH 开发编译时绝不中途休眠；
+  - 新增 `thor-power sleep`（立即休眠）与 `thor-power sleep-test [秒数]`（自动 RTC 休眠唤醒与统计自检）。
+
+### 4.3 实机休眠验证结果（内核 `#13`）
+
+- 直接 RTC 休眠测试（`rtcwake -m mem -s 15`）：`suspend_stats: success=1, fail=0`，APSS 硬件深睡 `293,756,193` XO ticks（**15.30 秒**，完整睡满闹钟周期），USB/Wi-Fi/5G/屏幕全自动恢复；
+- 完整 `systemd` 休眠链路测试（`rtcwake -m no -s 15 && systemctl suspend`）：`suspend_stats: success=2, fail=0`，APSS 深睡 **13.07 秒**，`thor-resuspend.service` 钩子自动触发并正确识别 USB 供电保持唤醒，唤醒后 Wi-Fi（`wlp1s0`）、5G/LTE（`qmapmux0.0` 双栈）与 Phosh 会话均零异常恢复。
+
+### 4.4 后续可继续深挖的微调项
+
+如果拔线整夜实测后发现深睡续航仍未压到 ~1%/h，可按实测结果继续推进：
+1. 在 [../output/panel-xiaomi-l1-38-0c-0a.c](../output/panel-xiaomi-l1-38-0c-0a.c) 的 `skip_init=true` 路径下验证仅发送 DCS `0x28`/`0x10`（Display Off + Sleep In）与 `0x11`/`0x29`（不复位不断电），进一步关闭 OLED DDIC 休眠电流；
+2. 为 Phosh 合入 `diting-ubuntu` 的暗屏唤醒补丁（`/run/thor-resuspend.dark`），防止无人值守误唤醒期间短暂亮屏。
